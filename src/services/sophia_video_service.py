@@ -29,8 +29,16 @@ from typing import Any
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+import requests
+
+from src.core.scoped_credential_vault import ScopedCredentialVault
 
 logger = logging.getLogger(__name__)
+
+# Sophia plugin id for scoped credential vault
+SOPHIA_PLUGIN_ID = "sophia"
+ELEVENLABS_PROVIDER = "elevenlabs"
+DID_PROVIDER = "did"
 
 # Security allowlists for identifiers and input sanitization
 SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -505,18 +513,58 @@ class SophiaVideoService:
         # MCU Billing deduction
         self._deduct_mcu(request.tenant_id, mcu_cost, mission_id=job_id)
 
+        # Resolve API keys from scoped credential vault (UI-added keys take effect)
+        vault = ScopedCredentialVault(owner="cli")
+        elevenlabs_key = vault.resolve(SOPHIA_PLUGIN_ID, ELEVENLABS_PROVIDER) or os.getenv("ELEVENLABS_API_KEY")
+        did_key = vault.resolve(SOPHIA_PLUGIN_ID, DID_PROVIDER) or os.getenv("DID_API_KEY")
+        credentials_present = bool(elevenlabs_key and did_key)
+
         # Generate artifact paths
         artifact_filename = f"{job_id}.mp4"
         artifact_path = self.artifacts_dir / artifact_filename
 
-        # In dry-run or offline execution, create placeholder video artifact
-        video_url = f"https://cdn.sophia.mekongmind.com/renders/{artifact_filename}"
-        if request.dry_run or not (os.getenv("ELEVENLABS_API_KEY") and os.getenv("DID_API_KEY")):
-            # Simulate deterministic artifact creation
-            mock_content = f"Sophia Video MP4 Container :: {job_id} :: Duration: {est_duration}s\n"
-            artifact_path.write_text(mock_content, encoding="utf-8")
+        # Decide execution mode: live API render when credentials present & not forced dry-run
+        live_render = credentials_present and not request.dry_run
 
         completed_at = datetime.now(timezone.utc).isoformat()
+
+        if live_render:
+            # --- Live API path: ElevenLabs TTS + D-ID video generation ---
+            audio_url = self._synthesize_voice(elevenlabs_key, request.script, request.voice_id)
+            video_url = self._generate_video(did_key, audio_url, request.avatar_id, request.aspect_ratio.value)
+            # Download artifact to local storage for persistence
+            try:
+                resp = requests.get(video_url, timeout=30)
+                resp.raise_for_status()
+                artifact_path.write_bytes(resp.content)
+                local_artifact_path = str(artifact_path)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to download rendered artifact (%s), keeping CDN URL only", exc)
+                local_artifact_path = None
+            metadata = {
+                "tenant_id": request.tenant_id,
+                "word_count": word_count,
+                "dry_run": False,
+                "subtitles": request.subtitles_enabled,
+                "dna_styling": dna_styling or {},
+                "mode": "live",
+                "providers": ["elevenlabs", "did"],
+            }
+        else:
+            # --- Dry-run / offline path: deterministic placeholder artifact ---
+            video_url = f"https://cdn.sophia.mekongmind.com/renders/{artifact_filename}"
+            mock_content = f"Sophia Video MP4 Container :: {job_id} :: Duration: {est_duration}s\n"
+            artifact_path.write_text(mock_content, encoding="utf-8")
+            local_artifact_path = str(artifact_path)
+            metadata = {
+                "tenant_id": request.tenant_id,
+                "word_count": word_count,
+                "dry_run": request.dry_run,
+                "subtitles": request.subtitles_enabled,
+                "dna_styling": dna_styling or {},
+                "mode": "dry-run" if request.dry_run else "offline",
+                "providers": [],
+            }
 
         result = VideoRenderResult(
             job_id=job_id,
@@ -524,7 +572,7 @@ class SophiaVideoService:
             status=JobStatus.COMPLETED,
             progress=100,
             video_url=video_url,
-            local_artifact_path=str(artifact_path),
+            local_artifact_path=local_artifact_path,
             duration_seconds=est_duration,
             credits_used=mcu_cost,
             aspect_ratio=request.aspect_ratio.value,
@@ -534,18 +582,56 @@ class SophiaVideoService:
             design_dna_applied=request.design_dna_name if dna_styling else None,
             created_at=now_utc,
             completed_at=completed_at,
-            metadata={
-                "tenant_id": request.tenant_id,
-                "word_count": word_count,
-                "dry_run": request.dry_run,
-                "subtitles": request.subtitles_enabled,
-                "dna_styling": dna_styling or {},
-            },
+            metadata=metadata,
         )
 
         # Save job record
         self._save_job(result)
         return result
+
+    def _synthesize_voice(self, api_key: str, script: str, voice_id: str) -> str:
+        """Call ElevenLabs TTS API and return the audio URL."""
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+        headers = {
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "text": script,
+            "model_id": "eleven_multilingual_v2",
+            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
+        }
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("audio_url", "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ElevenLabs synthesis failed (%s)", exc)
+            return ""
+
+    def _generate_video(
+        self, api_key: str, audio_url: str, avatar_id: str, aspect_ratio: str
+    ) -> str:
+        """Call D-ID video generation API and return the video URL."""
+        url = "https://api.d-id.com/talks"
+        headers = {
+            "Authorization": f"Basic {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "script": {"type": "audio", "audio_url": audio_url},
+            "source_url": f"https://cdn.sophia.mekongmind.com/avatars/{avatar_id}.jpg",
+            "config": {"stitch": True, "aspect_ratio": aspect_ratio},
+        }
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("result_url", "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("D-ID video generation failed (%s)", exc)
+            return ""
 
     def _save_job(self, result: VideoRenderResult) -> None:
         """Persist job record to storage."""

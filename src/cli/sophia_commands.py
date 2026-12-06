@@ -22,8 +22,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from src.core.scoped_credential_vault import ScopedCredentialVault
 from src.services.sophia_video_service import (
     AspectRatio,
+    SOPHIA_PLUGIN_ID,
     SophiaVideoService,
     VideoRenderRequest,
 )
@@ -294,6 +296,102 @@ def cancel_job(
         raise
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]❌ Failed to cancel job: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="api-key-store")
+def api_key_store(
+    provider: str = typer.Argument(..., help="Provider: elevenlabs or did"),
+    api_key: str = typer.Argument(..., help="API key value (never printed)"),
+    account: str = typer.Option(
+        "default",
+        "--account",
+        "-a",
+        help="Sophia account / tenant ID (e.g. billwill.mentor)",
+    ),
+) -> None:
+    """Store a provider API key in the scoped credential vault (encrypted at rest)."""
+    try:
+        vault = ScopedCredentialVault(owner="cli")
+        vault.store(SOPHIA_PLUGIN_ID, provider, api_key, scope=account)
+        console.print(
+            f"[green]✅ API key stored for provider '{provider}' (account: {account})[/green]\n"
+            f"[dim]Key is encrypted at rest in ~/.mekong/vault/ and never logged.[/dim]"
+        )
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]❌ Failed to store API key: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="api-key-list")
+def api_key_list(
+    account: str = typer.Option(
+        "default",
+        "--account",
+        "-a",
+        help="Sophia account / tenant ID (e.g. billwill.mentor)",
+    ),
+) -> None:
+    """List stored provider credentials (masked) for *account*."""
+    try:
+        vault = ScopedCredentialVault(owner="cli")
+        entries = vault.list_credentials(SOPHIA_PLUGIN_ID)
+        filtered = [e for e in entries if e.scope == account]
+
+        if not filtered:
+            console.print("[yellow]📭 No API keys stored for Sophia plugin[/yellow]")
+            return
+
+        table = Table(title=f"Sophia Credentials — Account: {account}")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Status", style="green")
+        table.add_column("Stored At", style="dim")
+
+        for e in filtered:
+            masked = (e.api_key[:4] + "…" + e.api_key[-4:]) if len(e.api_key or "") > 8 else "****"
+            table.add_row(
+                e.provider,
+                f"{masked} ({'expired' if e.is_expired else 'active'})",
+                e.stored_at.strftime("%Y-%m-%d %H:%M") if e.stored_at else "—",
+            )
+
+        console.print(table)
+
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]❌ Failed to list credentials: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="api-key-revoke")
+def api_key_revoke(
+    provider: str = typer.Argument(..., help="Provider: elevenlabs or did"),
+    account: str = typer.Option(
+        "default",
+        "--account",
+        "-a",
+        help="Sophia account / tenant ID (e.g. billwill.mentor)",
+    ),
+) -> None:
+    """Revoke (delete) a stored provider API key for *account*."""
+    try:
+        vault = ScopedCredentialVault(owner="cli")
+        existed = vault.revoke(SOPHIA_PLUGIN_ID, provider)
+        if existed:
+            console.print(
+                f"[green]✅ API key revoked for provider '{provider}' (account: {account})[/green]"
+            )
+        else:
+            console.print(
+                f"[yellow]⚠️ No API key found for provider '{provider}'[/yellow]"
+            )
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]❌ Failed to revoke API key: {exc}[/red]")
         raise typer.Exit(code=1)
 
 
