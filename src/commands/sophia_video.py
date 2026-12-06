@@ -142,12 +142,13 @@ def render_command(
 @app.command(name="status")
 def status_command(
     job_id: Annotated[str, typer.Argument(..., help="Job ID to check (e.g. sophia-...)")],
+    tenant: Annotated[str, typer.Option("--tenant", help="Tenant ID for access control")] = "default",
     json_output: Annotated[bool, typer.Option("--json", help="Output result as JSON")] = False,
 ) -> None:
     """Check status and metadata of a video render job."""
     try:
         clean_id = validate_job_id(job_id)
-        result = _service.get_job_status(clean_id)
+        result = _service.get_job_status(clean_id, tenant_id=tenant)
 
         if json_output:
             typer.echo(result.model_dump_json(indent=2))
@@ -173,7 +174,7 @@ def status_command(
 
 @app.command(name="list")
 def list_command(
-    tenant: Annotated[str, typer.Option("--tenant", help="Tenant ID filter (use 'all' for all tenants)")] = "default",
+    tenant: Annotated[str, typer.Option("--tenant", help="Tenant ID filter")] = "default",
     limit: Annotated[int, typer.Option("--limit", "-l", help="Maximum jobs to return")] = 20,
     json_output: Annotated[bool, typer.Option("--json", help="Output result as JSON")] = False,
 ) -> None:

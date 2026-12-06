@@ -326,7 +326,7 @@ def api_key_store(
         help="Sophia account / tenant ID (e.g. billwill.mentor)",
     ),
 ) -> None:
-    """Store a provider API key in the scoped credential vault (encrypted at rest)."""
+    """Store a provider API key in the scoped credential vault (file-system storage, access-controlled by tenant scope)."""
     try:
         vault = ScopedCredentialVault(owner="cli")
         vault.store(SOPHIA_PLUGIN_ID, provider, api_key, scope=account)
