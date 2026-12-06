@@ -1127,4 +1127,13 @@ def build_app() -> typer.Typer:
     _plugin_runtime.load_all()
     bind_plugin_commands(root, _plugin_runtime)
 
+    # Sophia AI Video Factory top-level sub-app (mekong sophia render-video ...)
+    from src.cli.sophia_commands import app as sophia_app  # noqa: E402
+
+    root.add_typer(
+        sophia_app,
+        name="sophia",
+        help="Sophia AI — AI video render and affiliate studio",
+    )
+
     return root
