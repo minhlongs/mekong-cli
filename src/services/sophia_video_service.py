@@ -549,15 +549,22 @@ class SophiaVideoService:
 
         completed_at = datetime.now(timezone.utc).isoformat()
 
+        render_error: str | None = None
+
         if live_render:
             # --- Live API path: ElevenLabs TTS + D-ID video generation ---
             audio_url = self._synthesize_voice(elevenlabs_key, request.script, request.voice_id)
             video_url = self._generate_video(did_key, audio_url, request.avatar_id, request.aspect_ratio.value)
+
+            # Track failures: empty URLs mean provider API failed
+            if not audio_url:
+                render_error = "ElevenLabs voice synthesis failed — check API key and quota"
+            elif not video_url:
+                render_error = "D-ID video generation failed — check API key and quota"
+
             # Download artifact to local storage for persistence (SSRF-protected)
-            if not _is_trusted_url(video_url):
-                logger.warning("Untrusted video URL rejected for download: %s", video_url)
-                local_artifact_path = None
-            else:
+            local_artifact_path = None
+            if video_url and _is_trusted_url(video_url):
                 try:
                     resp = requests.get(video_url, timeout=30)
                     resp.raise_for_status()
@@ -566,6 +573,11 @@ class SophiaVideoService:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Failed to download rendered artifact (%s), keeping CDN URL only", exc)
                     local_artifact_path = None
+            elif video_url:
+                logger.warning("Untrusted video URL rejected for download: %s", video_url)
+                video_url = ""
+                render_error = render_error or "Rendered video URL is not trusted — download aborted"
+
             metadata = {
                 "tenant_id": request.tenant_id,
                 "word_count": word_count,
@@ -591,13 +603,15 @@ class SophiaVideoService:
                 "providers": [],
             }
 
+        status = JobStatus.FAILED if render_error or (live_render and not video_url) else JobStatus.COMPLETED
+
         result = VideoRenderResult(
             job_id=job_id,
             title=request.title,
-            status=JobStatus.COMPLETED,
-            progress=100,
-            video_url=video_url,
-            local_artifact_path=local_artifact_path,
+            status=status,
+            progress=100 if status == JobStatus.COMPLETED else 0,
+            video_url=video_url or None,
+            local_artifact_path=local_artifact_path if status == JobStatus.COMPLETED else None,
             duration_seconds=est_duration,
             credits_used=mcu_cost,
             aspect_ratio=request.aspect_ratio.value,
@@ -607,6 +621,7 @@ class SophiaVideoService:
             design_dna_applied=request.design_dna_name if dna_styling else None,
             created_at=now_utc,
             completed_at=completed_at,
+            error=render_error,
             metadata=metadata,
         )
 

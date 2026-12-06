@@ -25,6 +25,7 @@ from rich.table import Table
 from src.core.scoped_credential_vault import ScopedCredentialVault
 from src.services.sophia_video_service import (
     AspectRatio,
+    JobStatus,
     SOPHIA_PLUGIN_ID,
     SophiaVideoService,
     VideoRenderRequest,
@@ -121,22 +122,37 @@ def render_video(
             typer.echo(result.model_dump_json(indent=2))
             return
 
-        console.print(
-            Panel(
-                f"[green]✅ Video Render Completed Successfully![/green]\n\n"
-                f"[bold]Account:[/bold] {account}\n"
-                f"[bold]Job ID:[/bold] {result.job_id}\n"
-                f"[bold]Status:[/bold] {result.status.value}\n"
-                f"[bold]Duration:[/bold] {result.duration_seconds:.1f}s\n"
-                f"[bold]Credits Used:[/bold] {result.credits_used} MCU\n"
-                f"[bold]Aspect Ratio:[/bold] {result.aspect_ratio}\n"
-                f"[bold]Presenter:[/bold] {result.avatar_id} ({result.voice_id})\n"
-                f"[bold]Design DNA:[/bold] {result.design_dna_applied or 'Default'}\n"
-                f"[bold]Artifact:[/bold] {result.local_artifact_path or result.video_url}",
-                title="Sophia Video Generation Result",
-                border_style="green",
+        if result.status == JobStatus.COMPLETED:
+            console.print(
+                Panel(
+                    f"[green]✅ Video Render Completed Successfully![/green]\n\n"
+                    f"[bold]Account:[/bold] {account}\n"
+                    f"[bold]Job ID:[/bold] {result.job_id}\n"
+                    f"[bold]Status:[/bold] {result.status.value}\n"
+                    f"[bold]Duration:[/bold] {result.duration_seconds:.1f}s\n"
+                    f"[bold]Credits Used:[/bold] {result.credits_used} MCU\n"
+                    f"[bold]Aspect Ratio:[/bold] {result.aspect_ratio}\n"
+                    f"[bold]Presenter:[/bold] {result.avatar_id} ({result.voice_id})\n"
+                    f"[bold]Design DNA:[/bold] {result.design_dna_applied or 'Default'}\n"
+                    f"[bold]Artifact:[/bold] {result.local_artifact_path or result.video_url}",
+                    title="Sophia Video Generation Result",
+                    border_style="green",
+                )
             )
-        )
+        else:
+            console.print(
+                Panel(
+                    f"[red]❌ Video Render Failed[/red]\n\n"
+                    f"[bold]Account:[/bold] {account}\n"
+                    f"[bold]Job ID:[/bold] {result.job_id}\n"
+                    f"[bold]Status:[/bold] {result.status.value}\n"
+                    f"[bold]Error:[/bold] {result.error or 'Unknown render failure'}\n"
+                    f"[bold]Aspect Ratio:[/bold] {result.aspect_ratio}\n"
+                    f"[bold]Presenter:[/bold] {result.avatar_id} ({result.voice_id})",
+                    title="Sophia Video Generation Result",
+                    border_style="red",
+                )
+            )
 
     except typer.Exit:
         raise
