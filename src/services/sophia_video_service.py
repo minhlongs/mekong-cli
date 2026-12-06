@@ -489,6 +489,57 @@ class SophiaVideoService:
             logger.warning("Failed to load design DNA '%s': %s", dna_name, exc)
             return None
 
+    def _validate_api_keys(
+        self, elevenlabs_key: str, did_key: str
+    ) -> tuple[bool, str | None]:
+        """Validate ElevenLabs and D-ID API keys before rendering.
+
+        Calls lightweight endpoints that do not consume credits:
+        - ElevenLabs: GET /v1/user (account info, no character cost)
+        - D-ID: GET /talks (list existing talks, no credit cost)
+
+        Returns (is_valid, error_message).
+        """
+        # Validate ElevenLabs key
+        try:
+            resp = requests.get(
+                "https://api.elevenlabs.io/v1/user",
+                headers={"xi-api-key": elevenlabs_key},
+                timeout=15,
+            )
+            if resp.status_code == 401:
+                return False, "ElevenLabs API key is invalid or revoked"
+            if resp.status_code == 403:
+                return False, "ElevenLabs API key lacks required permissions"
+            if resp.status_code >= 500:
+                return False, "ElevenLabs API is temporarily unavailable"
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            return False, f"ElevenLabs API validation failed: {exc}"
+        except requests.exceptions.RequestException as exc:
+            return False, f"ElevenLabs API is unreachable: {exc}"
+
+        # Validate D-ID key
+        try:
+            resp = requests.get(
+                "https://api.d-id.com/talks",
+                headers={"Authorization": f"Basic {did_key}"},
+                timeout=15,
+            )
+            if resp.status_code == 401:
+                return False, "D-ID API key is invalid or revoked"
+            if resp.status_code == 403:
+                return False, "D-ID API key lacks required permissions"
+            if resp.status_code >= 500:
+                return False, "D-ID API is temporarily unavailable"
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            return False, f"D-ID API validation failed: {exc}"
+        except requests.exceptions.RequestException as exc:
+            return False, f"D-ID API is unreachable: {exc}"
+
+        return True, None
+
     def _deduct_mcu(self, tenant_id: str, mcu_cost: int, mission_id: str) -> bool:
         """Deduct MCU credits for tenant. Returns True if successful or billing disabled."""
         if not self.enable_billing:
@@ -531,23 +582,62 @@ class SophiaVideoService:
         if request.design_dna_name:
             dna_styling = self._load_design_dna(request.design_dna_name)
 
-        # MCU Billing deduction
-        self._deduct_mcu(request.tenant_id, mcu_cost, mission_id=job_id)
-
         # Resolve API keys from scoped credential vault (UI-added keys take effect)
         vault = ScopedCredentialVault(owner="cli")
         elevenlabs_key = vault.resolve(SOPHIA_PLUGIN_ID, ELEVENLABS_PROVIDER) or os.getenv("ELEVENLABS_API_KEY")
         did_key = vault.resolve(SOPHIA_PLUGIN_ID, DID_PROVIDER) or os.getenv("DID_API_KEY")
         credentials_present = bool(elevenlabs_key and did_key)
 
-        # Generate artifact paths
-        artifact_filename = f"{job_id}.mp4"
-        artifact_path = self.artifacts_dir / artifact_filename
-
         # Decide execution mode: live API render when credentials present & not forced dry-run
         live_render = credentials_present and not request.dry_run
 
-        completed_at = datetime.now(timezone.utc).isoformat()
+        # Validate API keys before any billing or render (fail fast, no MCU spent)
+        if live_render and credentials_present:
+            keys_valid, keys_error = self._validate_api_keys(elevenlabs_key, did_key)
+            if not keys_valid:
+                render_error = keys_error or "API key validation failed"
+                video_url = None
+                local_artifact_path = None
+                status = JobStatus.FAILED
+                completed_at = datetime.now(timezone.utc).isoformat()
+
+                result = VideoRenderResult(
+                    job_id=job_id,
+                    title=request.title,
+                    status=status,
+                    progress=0,
+                    video_url=None,
+                    local_artifact_path=None,
+                    duration_seconds=est_duration,
+                    credits_used=0,
+                    aspect_ratio=request.aspect_ratio.value,
+                    template=request.template,
+                    avatar_id=request.avatar_id,
+                    voice_id=request.voice_id,
+                    design_dna_applied=request.design_dna_name if dna_styling else None,
+                    created_at=now_utc,
+                    completed_at=completed_at,
+                    error=render_error,
+                    metadata={
+                        "tenant_id": request.tenant_id,
+                        "word_count": word_count,
+                        "dry_run": False,
+                        "subtitles": request.subtitles_enabled,
+                        "dna_styling": dna_styling or {},
+                        "mode": "live",
+                        "providers": ["elevenlabs", "did"],
+                        "validation_failed": True,
+                    },
+                )
+                self._save_job(result)
+                return result
+
+        # MCU Billing deduction
+        self._deduct_mcu(request.tenant_id, mcu_cost, mission_id=job_id)
+
+        # Generate artifact paths
+        artifact_filename = f"{job_id}.mp4"
+        artifact_path = self.artifacts_dir / artifact_filename
 
         render_error: str | None = None
 
@@ -603,6 +693,7 @@ class SophiaVideoService:
                 "providers": [],
             }
 
+        completed_at = datetime.now(timezone.utc).isoformat()
         status = JobStatus.FAILED if render_error or (live_render and not video_url) else JobStatus.COMPLETED
 
         result = VideoRenderResult(
