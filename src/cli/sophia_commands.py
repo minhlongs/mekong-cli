@@ -14,11 +14,13 @@ Usage:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 
 from src.services.sophia_video_service import (
     AspectRatio,
@@ -141,6 +143,145 @@ def render_video(
         raise typer.Exit(code=1)
     except Exception as exc:  # noqa: BLE001
         console.print(f"[red]❌ Sophia Video Generation Failed: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="list-jobs")
+def list_jobs(
+    account: str = typer.Option(
+        "default",
+        "--account",
+        "-a",
+        help="Sophia account / tenant ID (e.g. billwill.mentor)",
+    ),
+    limit: int = typer.Option(20, "--limit", "-l", help="Maximum number of jobs to show"),
+    json_output: bool = typer.Option(False, "--json", help="Emit result as JSON"),
+) -> None:
+    """List recently generated video jobs for *account*."""
+    try:
+        service = SophiaVideoService()
+        jobs = service.list_jobs(tenant_id=account, limit=limit)
+
+        if json_output:
+            payload = [
+                {
+                    "job_id": j.job_id,
+                    "title": j.title,
+                    "status": j.status.value,
+                    "aspect_ratio": j.aspect_ratio,
+                    "credits_used": j.credits_used,
+                    "created_at": j.created_at,
+                    "local_artifact_path": j.local_artifact_path,
+                }
+                for j in jobs
+            ]
+            typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+            return
+
+        if not jobs:
+            console.print(f"[yellow]📭 No video jobs found for account '{account}'[/yellow]")
+            return
+
+        table = Table(title=f"Sophia Video Jobs — Account: {account}")
+        table.add_column("Job ID", style="cyan", no_wrap=True)
+        table.add_column("Title", style="white")
+        table.add_column("Status", style="green")
+        table.add_column("Ratio", style="magenta")
+        table.add_column("MCU", style="yellow", justify="right")
+        table.add_column("Created", style="dim")
+
+        for j in jobs:
+            table.add_row(
+                j.job_id,
+                j.title,
+                j.status.value,
+                j.aspect_ratio,
+                str(j.credits_used),
+                j.created_at[:16],
+            )
+
+        console.print(table)
+
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]❌ Failed to list jobs: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="status")
+def job_status(
+    job_id: str = typer.Argument(..., help="Sophia video job ID (e.g. sophia-xxx...)"),
+    json_output: bool = typer.Option(False, "--json", help="Emit result as JSON"),
+) -> None:
+    """Show status of a video render *job_id*."""
+    try:
+        service = SophiaVideoService()
+        result = service.get_job_status(job_id)
+
+        if json_output:
+            typer.echo(result.model_dump_json(indent=2, ensure_ascii=False))
+            return
+
+        console.print(
+            Panel(
+                f"[bold]Job ID:[/bold] {result.job_id}\n"
+                f"[bold]Status:[/bold] {result.status.value}\n"
+                f"[bold]Progress:[/bold] {result.progress}%\n"
+                f"[bold]Duration:[/bold] {result.duration_seconds:.1f}s\n"
+                f"[bold]Credits:[/bold] {result.credits_used} MCU\n"
+                f"[bold]Ratio:[/bold] {result.aspect_ratio}\n"
+                f"[bold]Presenter:[/bold] {result.avatar_id}\n"
+                f"[bold]Voice:[/bold] {result.voice_id}\n"
+                f"[bold]Artifact:[/bold] {result.local_artifact_path or result.video_url or '—'}\n"
+                f"{f'[red]Error:[/red] {result.error}' if result.error else ''}",
+                title=f"Sophia Video Job Status — {job_id}",
+                border_style="blue",
+            )
+        )
+
+    except FileNotFoundError as exc:
+        console.print(f"[red]❌ {exc}[/red]")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]❌ Failed to get job status: {exc}[/red]")
+        raise typer.Exit(code=1)
+
+
+@app.command(name="cancel-job")
+def cancel_job(
+    job_id: str = typer.Argument(..., help="Sophia video job ID to cancel"),
+    json_output: bool = typer.Option(False, "--json", help="Emit result as JSON"),
+) -> None:
+    """Cancel a video render *job_id* (only if SUBMITTED or PROCESSING)."""
+    try:
+        service = SophiaVideoService()
+        result = service.cancel_job(job_id)
+
+        if json_output:
+            typer.echo(result.model_dump_json(indent=2, ensure_ascii=False))
+            return
+
+        console.print(
+            Panel(
+                f"[bold]Job ID:[/bold] {result.job_id}\n"
+                f"[bold]Status:[/bold] {result.status.value}\n"
+                f"[bold]Error:[/bold] {result.error or '—'}\n"
+                f"[bold]Cancelled at:[/bold] {result.completed_at or '—'}",
+                title=f"Sophia Video Job Cancelled — {job_id}",
+                border_style="red",
+            )
+        )
+
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(f"[red]❌ {exc}[/red]")
+        raise typer.Exit(code=1)
+    except typer.Exit:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]❌ Failed to cancel job: {exc}[/red]")
         raise typer.Exit(code=1)
 
 

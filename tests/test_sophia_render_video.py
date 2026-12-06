@@ -16,7 +16,7 @@ from src.cli.sophia_commands import app
 
 
 def _run(args: list[str]):
-    return CliRunner().invoke(app, args)
+    return CliRunner().invoke(app, ["render-video"] + args)
 
 
 def test_render_video_valid_account_dry_run(tmp_path) -> None:
@@ -80,3 +80,22 @@ def test_render_video_rejects_empty_account() -> None:
     result = _run(["--script", "script text", "--dry-run"])
     # Typer treats missing required option as usage error (exit code 2).
     assert result.exit_code != 0
+
+
+def test_cancel_job_rejects_nonexistent_job() -> None:
+    """Cancelling a non-existent job must fail fast."""
+    result = _run(
+        [
+            "--account",
+            "billwill.mentor",
+            "--script",
+            "script text",
+            "--dry-run",
+        ],
+    )
+    # render first to create a job, then try cancel with bogus id
+    assert result.exit_code == 0
+
+    cancel_result = CliRunner().invoke(app, ["cancel-job", "sophia-nonexistent-12345678"])
+    assert cancel_result.exit_code == 1
+    assert "not found" in cancel_result.output.lower()

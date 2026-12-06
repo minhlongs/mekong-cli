@@ -7,7 +7,7 @@ Single source of truth for all wired commands. Auto-generated from `build_app()`
 | Metric | Count |
 |--------|-------|
 | Registered groups | 40 |
-| Total commands | 129 |
+| Total commands | 132 |
 
 ## Command Index
 
@@ -47,7 +47,7 @@ Single source of truth for all wired commands. Auto-generated from `build_app()`
 | 32 | tasks | run | cli.commands.tasks |
 | 33 | telegram | start, status | cli.autonomous_commands |
 | 34 | thue | gtgt, tncn, tndn | cli.funnel_commands |
-| 35 | sophia | render-video | cli.sophia_commands |
+| 35 | sophia | render-video, list-jobs, status, cancel-job | cli.sophia_commands |
 | 36 | tools | discover, list, run, stats, video (sub-app) | cli.tools_browse_collab_commands + commands.sophia_video |
 | 37 | ui | approve, audit, benchmark, build, redesign, study | cli.ui_commands |
 | 38 | usage | export, overage, report, show, sync | cli.usage_commands |
@@ -78,6 +78,7 @@ Three core business funnels and Sophia Video Factory wired into the `mekong` bin
 ## Change Log
 
 - 2026-09-12 — Phase 5 Sophia AI Video Factory wired under `tools video` (8 subcommands: create, render, status, list, avatars, voices, templates, cost) and re-exported in `src/cli/funnel_commands.py`. 39 registered groups preserved.
+- 2026-12-06 — Sophia CLI `sophia` top-level sub-app: added `list-jobs`, `status`, `cancel-job` commands; fixed MCU deduction `balance.balance` → `balance` bug. Groups: 40 → 40, Commands: 129 → 132.
 - 2026-09-11 — Phase 6 Cloud Deploy Unification: `run`, `status`, and `rollback` mounted onto `deploy` group with dry-run support and flag smuggling defense.
 - 2026-09-09 — Rewritten from 48 phantom entries to actual 39 groups / 128 commands from `build_app()`. Gap #10 CLOSED (zalo-oa, thue, ke-toan reconnected).
 - 2026-08-16 — Initial registry created from 47 command files + spec-kit synthesis

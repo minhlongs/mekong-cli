@@ -471,7 +471,7 @@ class SophiaVideoService:
             billing = MCUBilling()
             # If tenant doesn't exist, we add credits in dry-run/test mode
             balance = billing.get_balance(tenant_id)
-            if balance.balance < mcu_cost:
+            if balance < mcu_cost:
                 # In non-production/dry-run, credit tenant if missing
                 billing.add_credits(tenant_id, 1000, "Initial Sophia Video seed allocation")
 
@@ -566,6 +566,29 @@ class SophiaVideoService:
         raw = job_file.read_text(encoding="utf-8")
         data = json.loads(raw)
         return VideoRenderResult.model_validate(data)
+
+    def cancel_job(self, job_id: str) -> VideoRenderResult:
+        """Mark a job as cancelled if it is still in SUBMITTED or PROCESSING state."""
+        cleaned_id = validate_job_id(job_id)
+        job_file = self.jobs_dir / f"{cleaned_id}.json"
+        if not job_file.exists():
+            msg = f"Sophia video job not found: {cleaned_id}"
+            raise FileNotFoundError(msg)
+
+        raw = job_file.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        result = VideoRenderResult.model_validate(data)
+
+        if result.status not in (JobStatus.SUBMITTED, JobStatus.PROCESSING):
+            msg = f"Cannot cancel job '{cleaned_id}' in status '{result.status.value}'"
+            raise ValueError(msg)
+
+        result.status = JobStatus.FAILED
+        result.error = "Cancelled by user"
+        result.completed_at = datetime.now(timezone.utc).isoformat()
+
+        self._save_job(result)
+        return result
 
     def list_jobs(self, tenant_id: str = "default", limit: int = 20) -> list[VideoRenderResult]:
         """List recently generated video jobs for a tenant."""
