@@ -37,8 +37,8 @@ def test_bilingual_readmes_contain_all_25_steps_and_5_phases() -> None:
     readme_vi = _read("README.vi.md")
     assert "README.vi.md" in readme_en
     assert "README.md" in readme_vi
-    assert "189 Typer CLI command groups" in readme_en
-    assert "189 nhóm lệnh Typer CLI" in readme_vi
+    assert "190 Typer CLI command groups" in readme_en
+    assert "190 nhóm lệnh Typer CLI" in readme_vi
 
     assert len(TWENTY_FIVE_OPENCORE_STEPS) == 25
     for phase in OpenCorePhase:
