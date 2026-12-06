@@ -117,7 +117,7 @@ def test_selective_router_citations_timeout_failover_budget_and_unknown_cost(tmp
 def test_recipe_allowlist_misa_export_tenant_provisioner_pilot_handoff_and_cli(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Validate Goose recipe, MCP SHA-256 allowlist, MISA CSV/XML/JSON, tenant CLI, Pilot A handoff, and 189 groups."""
+    """Validate Goose recipe, MCP SHA-256 allowlist, MISA CSV/XML/JSON, tenant CLI, Pilot A handoff, and 190 groups."""
     recipe = load_declarative_recipe(DEFAULT_PILOT_A_RECIPE_PATH)
     assert recipe.min_confidence == 0.85 and recipe.low_confidence_action == "HANDOFF_ZALO_OA_MANAGER"
     for pack_rel in ("src/opc/packs/client-proposal-followup/pack.json", "src/opc/packs/vn-sme-ops/pack.json"):
@@ -163,7 +163,7 @@ def test_recipe_allowlist_misa_export_tenant_provisioner_pilot_handoff_and_cli(
         provision_isolated_tenant(tmp_path / "tenants", "../escape", "X", "Y")
 
     app = build_app()
-    assert len(app.registered_groups) == 189
+    assert len(app.registered_groups) == 190
     r_prov = cli_runner.invoke(app, ["opc", "provision-tenant", "--tenant-id", "cli_t1", "--business-name", "SME CLI", "--owner-name", "Bình", "--base-dir", str(tmp_path / "cli_t"), "--json"])
     assert r_prov.exit_code == 0 and json.loads(r_prov.stdout)["tenant_id"] == "cli_t1"
     r_rec = cli_runner.invoke(app, ["opc", "validate-recipe", "--manifest", str(REPO_ROOT / "src/opc/packs/vn-sme-ops/pack.json"), "--json"])
