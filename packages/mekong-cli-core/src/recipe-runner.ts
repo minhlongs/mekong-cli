@@ -10,8 +10,8 @@ import { join, resolve } from 'node:path';
 import { exec } from 'node:child_process';
 import { promisify } from 'node:util';
 
-import { loadRecipe, resolveRecipePath } from '../../../plugins/mekong-tasks/recipe-loader.js';
-import type { Recipe, MarkdownRecipe, JsonRecipe, MarkdownStep, DagGroup, DagCommand } from '../../../plugins/mekong-tasks/types.js';
+import { loadRecipe, resolveRecipePath } from '@mekong/mekong-tasks';
+import type { Recipe, MarkdownRecipe, JsonRecipe, MarkdownStep, DagGroup, DagCommand } from '@mekong/mekong-tasks';
 
 import { PlatformDetector } from './core/platform-detector.js';
 

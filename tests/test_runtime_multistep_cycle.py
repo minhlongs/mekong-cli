@@ -175,15 +175,17 @@ def test_repair_budget_exhausted_fails() -> None:
         return v
 
     with patch.object(rt, "verify", side_effect=recording_verify):
-        rt._run_task_loop(task, criteria)
+        result = rt._run_task_loop(task, criteria)
 
     # All verifications were failures.
     assert verdicts, "verify was never called"
     assert all(v.passed is False for v in verdicts)
     # The last verdict is the final, non-passing one.
     assert verdicts[-1].passed is False
-    # Repair budget exhausted: _repair_count reached the cap.
-    assert rt._repair_count == _MAX_REPAIR_ATTEMPTS
+    # Repair budget exhausted: per-task repair_count reached the cap (metadata
+    # is set on the returned result by _run_task_loop).
+    assert result.metadata.get("repair_exhausted") is True
+    assert result.metadata.get("repair_count") == _MAX_REPAIR_ATTEMPTS
     # The inner loop retries at most _MAX_REPAIR_ATTEMPTS times; the final
     # verify failure exits the loop before execute() is called again, so the
     # total dispatch count equals the cap (not cap+1).

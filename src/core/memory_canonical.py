@@ -129,7 +129,13 @@ class MemoryStore:
         # Try semantic vector search
         semantic_results = self._semantic_search(goal_pattern, top_k=10)
         if semantic_results:
-            return semantic_results
+            # Relevance check: hash vectors can collide, so only trust
+            # semantic hits whose goal actually contains the query pattern.
+            # Otherwise fall through to substring matching below.
+            pattern = goal_pattern.lower()
+            relevant = [e for e in semantic_results if pattern in e.goal.lower()]
+            if relevant:
+                return relevant
 
         # External facade fallback
         if _FACADE_AVAILABLE:

@@ -155,7 +155,9 @@ class TestExecuteLlmStep:
         mock_client.is_available = False
         with patch("src.providers.llm.client.get_client", return_value=mock_client):
             result = executor._execute_llm_step(step)
-            assert result.exit_code == 0
+            # LLM offline is a failure, not success — non-zero exit so the
+            # orchestrator's failure handling sees reality.
+            assert result.exit_code == 1
             assert "[SKIPPED] LLM offline" in result.stdout
             assert result.metadata["skipped"] is True
 
@@ -185,7 +187,8 @@ class TestExecuteApiStep:
         step = RecipeStep(order=1, title="Test", description="API", params={"type": "api"})
         executor = RecipeExecutor(recipe)
         result = executor._execute_api_step(step)
-        assert result.exit_code == 0
+        # Missing URL is a misconfiguration, not success — non-zero exit.
+        assert result.exit_code == 1
         assert "[SKIPPED] No URL" in result.stdout
 
     def test_api_http_error(self):

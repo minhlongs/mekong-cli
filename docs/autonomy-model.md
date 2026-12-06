@@ -102,3 +102,38 @@ unknown capability risk level (invalid risk string can never default-allow).
 Every classify/classify_risk/approval path writes an audit entry
 (`record_audit`). Audit persistence is failure-tolerant: if the sink is
 unwritable the decision still proceeds with the entry retained in memory.
+
+## Circuit Breaker Boundary
+
+Four circuit breakers operate in distinct domains. They never import each
+other and keep fully independent state keyed by different identifiers:
+
+| Class | Domain | Keyed by |
+|---|---|---|
+| `FailureCircuitBreaker` (`src/core/failure_circuit_breaker.py`) | autonomy loop guard — blocks goals that exceed failure/replan limits | goal string |
+| `CircuitBreaker` (`src/core/circuit_breaker.py:25`) | service fault tolerance (LLM / API / browse calls) | service name (+ call/fallback) |
+| `CircuitBreaker` (`src/daemon/circuit_breaker.py`) | daemon external-service protection | name |
+| URL failover (`src/core/gateway_client/circuit_breaker.py`) | gateway client URL failover | URL |
+
+### Cosmetic note
+
+`CircuitState` (`src/core/circuit_breaker.py:25`) and `BreakerState`
+(`src/core/failure_circuit_breaker.py:40`) are declared identically
+(CLOSED / OPEN / HALF_OPEN) but are separate enum types with no import
+relationship. The duplication is intentional so each module stays
+self-contained; there is no import conflict.
+
+### Interaction rules
+
+- The autonomy loop guard is consulted in `MekongCoreRuntimeImpl.execute()`
+  (`src/core/runtime_adapter.py:727`, Gate 0) and
+  `AutonomousEngine.process_goal()` (`src/core/autonomous.py:171`) *before*
+  governance or cost gates. Fresh instances always allow a first attempt.
+- Service breakers (`src/core/circuit_breaker.py`) guard individual LLM/API/
+  browse calls inside `RecipeExecutor` (`src/harness/pev/executor.py`) and
+  have no visibility into goal-level state.
+- The daemon breaker (`src/daemon/circuit_breaker.py`) protects external
+  service calls from the daemon process and is unrelated to the autonomy
+  loop.
+- The gateway client breaker (`src/core/gateway_client/circuit_breaker.py`)
+  manages per-URL failover for gateway clients.

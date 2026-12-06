@@ -29,6 +29,8 @@ from ..dag_scheduler import DAGScheduler, validate_dag
 from .display import display_report, format_status
 from .models import OrchestrationResult, OrchestrationStatus, StepResult
 from .rollback import handle_failure
+from ..autonomous_loop_controller import AutonomousLoopController
+from ..failure_circuit_breaker import FailureCircuitBreaker
 
 if TYPE_CHECKING:
     from src.providers.llm.client import LLMClient
@@ -86,6 +88,13 @@ class RecipeOrchestrator:
         else:
             self.dispatcher = None
 
+        # Autonomy loop guard (AUTONOMY_GAPS #12): per-goal circuit breaker +
+        # loop controller. Fresh instances always allow a first attempt;
+        # a tripped breaker or halted goal short-circuits run_from_goal
+        # before any planning or execution happens.
+        self._loop_controller = AutonomousLoopController()
+        self._failure_breaker = FailureCircuitBreaker()
+
         # BMAD loader
         self.bmad_loader: Optional[Any] = None
         try:
@@ -93,6 +102,20 @@ class RecipeOrchestrator:
             self.bmad_loader = BMADWorkflowLoader()
         except ImportError:
             self.console.print("[yellow]Warning: BMAD loader not available[/yellow]")
+
+    def _record_goal_outcome(self, goal: str, result: OrchestrationResult) -> None:
+        """Record execution outcome into loop controller and failure breaker.
+
+        Only genuine execution outcomes are recorded: a Gate-0 block is a
+        deterministic policy decision, not a transient failure, so it never
+        pollutes failure streaks or trips breakers.
+        """
+        if result.status == OrchestrationStatus.SUCCESS:
+            self._loop_controller.record_success(goal)
+            self._failure_breaker.on_success(goal)
+        else:
+            self._loop_controller.record_failure(goal)
+            self._failure_breaker.on_failure(goal)
 
     # ------------------------------------------------------------------
     # Public entry points
@@ -115,6 +138,24 @@ class RecipeOrchestrator:
 
         goal_start_time = time.time()
         self.telemetry.start_trace(goal)
+
+        # Gate 0: block goals whose breaker is OPEN or that exceeded
+        # failure/replan limits, before any planning or execution.
+        # Fresh instances always allow a first attempt.
+        if not self._failure_breaker.can_attempt(goal):
+            return OrchestrationResult(
+                status=OrchestrationStatus.FAILED,
+                recipe=Recipe(name=goal, description=goal, steps=[]),
+                total_steps=0,
+                errors=["circuit_open: goal blocked by failure circuit breaker"],
+            )
+        if self._loop_controller.should_stop_goal(goal):
+            return OrchestrationResult(
+                status=OrchestrationStatus.FAILED,
+                recipe=Recipe(name=goal, description=goal, steps=[]),
+                total_steps=0,
+                errors=["goal_halted: goal exceeded failure/replan limits"],
+            )
 
         # AGI pre-execution hints + world snapshot
         world_before = self._agi.print_pre_execution_hints(goal, self.console)
@@ -168,6 +209,7 @@ class RecipeOrchestrator:
 
         # PHASE 2 & 3: EXECUTE -> VERIFY
         result = self.run_from_recipe(recipe, progress_callback=progress_callback)
+        self._record_goal_outcome(goal, result)
 
         # Attach plan constitutional score
         result.constitutional_plan_score = plan_constitutional_review.overall_score
@@ -205,6 +247,26 @@ class RecipeOrchestrator:
         progress_callback: Optional[Callable[..., None]] = None,
     ) -> OrchestrationResult:
         """Execute existing recipe with verification (EXECUTE -> VERIFY)."""
+        # Gate 0: block goals whose breaker is OPEN or that exceeded
+        # failure/replan limits, before any execution happens. Keeps this
+        # entry point consistent with run_from_goal (AUTONOMY_GAPS #12).
+        goal_name = getattr(recipe, "name", "") or ""
+        if goal_name:
+            if not self._failure_breaker.can_attempt(goal_name):
+                return OrchestrationResult(
+                    status=OrchestrationStatus.FAILED,
+                    recipe=recipe,
+                    total_steps=len(recipe.steps),
+                    errors=["circuit_open: goal blocked by failure circuit breaker"],
+                )
+            if self._loop_controller.should_stop_goal(goal_name):
+                return OrchestrationResult(
+                    status=OrchestrationStatus.FAILED,
+                    recipe=recipe,
+                    total_steps=len(recipe.steps),
+                    errors=["goal_halted: goal exceeded failure/replan limits"],
+                )
+
         workflow_id = uuid.uuid4().hex[:12]
         result = OrchestrationResult(
             status=OrchestrationStatus.SUCCESS,

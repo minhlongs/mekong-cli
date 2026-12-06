@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Literal, cast
 
+from src.core.autonomous_loop_controller import AutonomousLoopController
+from src.core.failure_circuit_breaker import FailureCircuitBreaker
 from src.core.protocols import Plan, PlanStatus, Step, GoalEngine
 from src.core.memory_separation import MemoryTier
 from src.core.dag_scheduler import DAGScheduler, _get_order
@@ -306,7 +308,7 @@ def _classify_intent(intent: str) -> str:
 
 
 class MekongCoreRuntimeImpl:
-    def __init__(self, *, dispatcher, tool_registry, memory_store=None, memory_separation=None, billing=None, telemetry=None, llm_router=None, capability_bus=None, agent_id="default", governance=None, max_cost_usd: float | None = None, agent_registry=None, goal_engine: GoalEngine | None = None, verifier=None, role_agent_map: dict[str, str] | None = None, intent_keywords: dict[str, str] | None = None) -> None:
+    def __init__(self, *, dispatcher, tool_registry, memory_store=None, memory_separation=None, billing=None, telemetry=None, llm_router=None, capability_bus=None, agent_id="default", governance=None, max_cost_usd: float | None = None, agent_registry=None, goal_engine: GoalEngine | None = None, verifier=None, role_agent_map: dict[str, str] | None = None, intent_keywords: dict[str, str] | None = None, loop_controller: AutonomousLoopController | None = None, failure_breaker: FailureCircuitBreaker | None = None) -> None:
         """Construct the runtime.
 
         Memory model (SC7 convergence):
@@ -333,7 +335,11 @@ class MekongCoreRuntimeImpl:
         self._agent_id = agent_id
         self._destroyed = False
         self._governance = governance
-        self._repair_count: int = 0
+        # AUTONOMY_GAPS #12: loop controller + failure breaker guard the goal
+        # execution path so a halted/tripped goal cannot flow through this
+        # runtime unimpeded. Fresh instances allow a first attempt.
+        self._loop_controller = loop_controller or AutonomousLoopController()
+        self._failure_breaker = failure_breaker or FailureCircuitBreaker()
         self._mission_id: str | None = None
         self._mission_tracer: Any | None = None
         # AUTONOMY_GAPS #6 — cost guard: hard ceiling on cumulative spend.
@@ -713,12 +719,24 @@ class MekongCoreRuntimeImpl:
         goal_text = task.params.get("description", getattr(task.step, "description", ""))
         meta: dict[str, Any] = {"agent": task.agent.name}
 
-        # Gate 1: Repair retry limit
-        if self._repair_count >= 3:
+        # Gate 0: Failure circuit breaker + loop controller (AUTONOMY_GAPS #12)
+        # Block goals whose breaker is OPEN or that have exceeded failure/replan
+        # limits before any governance or cost gate runs. Fresh instances allow
+        # a first attempt; this never blocks an un-seen goal.
+        if not self._failure_breaker.can_attempt(goal_text):
+            meta["gate_blocked"] = True
             return Result(
                 task_id=task.id,
                 output=None,
-                error="Max repair retries (3) exceeded",
+                error="circuit_open: goal blocked by failure circuit breaker",
+                metadata=meta,
+            )
+        if self._loop_controller.should_stop_goal(goal_text):
+            meta["gate_blocked"] = True
+            return Result(
+                task_id=task.id,
+                output=None,
+                error="goal_halted: goal exceeded failure/replan limits",
                 metadata=meta,
             )
 
@@ -839,12 +857,12 @@ class MekongCoreRuntimeImpl:
 
                         # Gate 4: max_iterations — cap repair iterations for this agent
                         if agent_meta is not None and agent_meta.max_iterations is not None:
-                            if self._repair_count >= agent_meta.max_iterations:
+                            if self._loop_controller.should_stop_goal(goal_text):
                                 meta["gate_blocked"] = True
                                 return Result(
                                     task_id=task.id,
                                     output=None,
-                                    error=f"Agent iteration cap exceeded: {self._repair_count} >= {agent_meta.max_iterations}",
+                                    error=f"Agent iteration cap exceeded: goal '{goal_text}' halted",
                                     metadata=meta,
                                 )
 
@@ -967,10 +985,13 @@ class MekongCoreRuntimeImpl:
         return _report_to_verification(report)
 
     def repair(self, verification: Verification) -> RepairAction:
-        """Attempt to repair a failed result. Abort after 3 retries."""
-        if self._repair_count >= 3:
-            return RepairAction(strategy=RepairStrategy.ESCALATE)
-        self._repair_count += 1
+        """Classify a failed result into a repair strategy.
+
+        The per-goal repair budget is enforced by ``_run_task_loop``
+        (per-task ``task_repair_count`` capped at ``_MAX_REPAIR_ATTEMPTS``),
+        so this method stays stateless — it only decides *how* to repair,
+        not *whether* to abort.
+        """
         if verification.failures:
             has_error = any("error" in f.lower() for f in verification.failures)
             return RepairAction(strategy=RepairStrategy.RETRY if has_error else RepairStrategy.FALLBACK)
@@ -1182,11 +1203,31 @@ class MekongCoreRuntimeImpl:
 
         return [results[str(t.step.id)] for t in ordered]
 
+    def _record_goal_outcome(self, goal_text: str, result: Result) -> None:
+        """Record execution outcome into loop controller and failure breaker.
+
+        Gate-blocked outcomes are deterministic policy decisions, not transient
+        failures — they never pollute failure streaks or trip breakers.
+        """
+        if result.metadata.get("gate_blocked", False):
+            return
+        if result.error is None:
+            self._loop_controller.record_success(goal_text)
+            self._failure_breaker.on_success(goal_text)
+        else:
+            self._loop_controller.record_failure(goal_text)
+            self._failure_breaker.on_failure(goal_text)
+
     def _run_task_loop(self, task: Task, criteria: Criteria) -> Result:
         attempts = 0
         if self._is_cancelled():
             return self._cancelled_result(task)
+        goal_text = task.params.get("description", getattr(task.step, "description", ""))
         result = self.execute(task)
+        self._record_goal_outcome(goal_text, result)
+        # Per-task repair budget (G1 fix): each task gets its own repair counter
+        # so a failure in one task never starves a later task's self-healing.
+        task_repair_count = 0
         while attempts < _MAX_REPAIR_ATTEMPTS:
             if self._is_cancelled():
                 logger.warning("Mission cancelled task=%s", task.id)
@@ -1201,13 +1242,21 @@ class MekongCoreRuntimeImpl:
             if verification.passed or result.metadata.get("gate_blocked", False):
                 return result
             attempts += 1
+            task_repair_count += 1
             logger.warning("Verify failed task=%s attempt=%d: %s", task.id, attempts, verification.failures)
             action = self.repair(verification)
-            if action.strategy in (RepairStrategy.ESCALATE, RepairStrategy.ROLLBACK):
-                logger.error("Repair %s task=%s", action.strategy.value, task.id)
+            # Per-task budget exhausted (G1 fix) or repair signals escalation
+            # — stop retrying and return the last result with a clear marker.
+            if action.strategy in (RepairStrategy.ESCALATE, RepairStrategy.ROLLBACK) or task_repair_count >= _MAX_REPAIR_ATTEMPTS:
+                logger.error("Repair budget exhausted task=%s repairs=%d", task.id, task_repair_count)
+                result.metadata["repair_exhausted"] = True
+                result.metadata["repair_count"] = task_repair_count
                 return result
             result = self.execute(task)
+            self._record_goal_outcome(goal_text, result)
         logger.error("Max repair attempts exceeded task=%s", task.id)
+        result.metadata["repair_exhausted"] = True
+        result.metadata["repair_count"] = task_repair_count
         return result
 
     def _check_cost_guard(self, cost_estimate: Any) -> str | None:

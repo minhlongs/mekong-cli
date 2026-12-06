@@ -180,6 +180,8 @@ class Governance:
         self.audit_path = audit_path or ".mekong/audit.yaml"
         self._halted = False
         self._audit: list[AuditEntry] = []
+        self._rejection_count = 0
+        self._rejection_threshold = 5
         self._load_audit()
 
     def classify(self, goal: str) -> GovernanceDecision:
@@ -470,6 +472,24 @@ class Governance:
                 )
                 decision.approved = False
                 self._record_audit_for_decision(goal, decision, "rejected")
+                # Count rejection and check threshold for system-wide halt
+                self._rejection_count += 1
+                if self._rejection_count >= self._rejection_threshold:
+                    bus = get_event_bus()
+                    bus.emit(
+                        EventType.GOVERNANCE_THRESHOLD_EXCEEDED,
+                        {
+                            "rejection_count": self._rejection_count,
+                            "threshold": self._rejection_threshold,
+                            "goal": goal,
+                        },
+                    )
+                    logger.error(
+                        "Governance: rejection threshold exceeded (%d/%d) — halting system",
+                        self._rejection_count,
+                        self._rejection_threshold,
+                    )
+                    self.halt()
                 return False
             logger.warning(
                 "Governance: auto-approving '%s' via GOVERNANCE_AUTO_APPROVE",

@@ -38,6 +38,7 @@ class EventType(str, Enum):
     RECIPE_DEPRECATED = "recipe_deprecated"
     AUTONOMOUS_CYCLE = "autonomous_cycle"
     GOVERNANCE_BLOCKED = "governance_blocked"
+    GOVERNANCE_THRESHOLD_EXCEEDED = "governance_threshold_exceeded"
     HALT_TRIGGERED = "halt_triggered"
     HEALTH_WARNING = "health_warning"
     HEALTH_CRITICAL = "health_critical"
@@ -117,7 +118,7 @@ class EventBus:
             try:
                 callback(event)
             except Exception as e:
-                logger.debug("Event subscriber callback failed: %s", e)
+                logger.warning("Event subscriber callback failed: %s", e)
         return event
 
     def clear(self) -> None:

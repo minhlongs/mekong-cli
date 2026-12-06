@@ -6,8 +6,8 @@ Single source of truth for all wired commands. Auto-generated from `build_app()`
 
 | Metric | Count |
 |--------|-------|
-| Registered groups | 39 |
-| Total commands | 128 |
+| Registered groups | 40 |
+| Total commands | 129 |
 
 ## Command Index
 
@@ -47,11 +47,12 @@ Single source of truth for all wired commands. Auto-generated from `build_app()`
 | 32 | tasks | run | cli.commands.tasks |
 | 33 | telegram | start, status | cli.autonomous_commands |
 | 34 | thue | gtgt, tncn, tndn | cli.funnel_commands |
-| 35 | tools | discover, list, run, stats, video (sub-app) | cli.tools_browse_collab_commands + commands.sophia_video |
-| 36 | ui | approve, audit, benchmark, build, redesign, study | cli.ui_commands |
-| 37 | usage | export, overage, report, show, sync | cli.usage_commands |
-| 38 | vendor | delist, list, onboard | cli.commands.vendor_marketplace |
-| 39 | zalo-oa | broadcast, caption, followers, post, send | cli.funnel_commands |
+| 35 | sophia | render-video | cli.sophia_commands |
+| 36 | tools | discover, list, run, stats, video (sub-app) | cli.tools_browse_collab_commands + commands.sophia_video |
+| 37 | ui | approve, audit, benchmark, build, redesign, study | cli.ui_commands |
+| 38 | usage | export, overage, report, show, sync | cli.usage_commands |
+| 39 | vendor | delist, list, onboard | cli.commands.vendor_marketplace |
+| 40 | zalo-oa | broadcast, caption, followers, post, send | cli.funnel_commands |
 
 ## Vietnam Business Funnels (100% Complete)
 

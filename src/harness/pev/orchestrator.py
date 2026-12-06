@@ -10,16 +10,22 @@ executor already handles.
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from pathlib import Path
 
+from src.core.autonomous_loop_controller import AutonomousLoopController
+from src.core.event_bus import EventType, get_event_bus
+from src.core.failure_circuit_breaker import FailureCircuitBreaker
 from src.core.memory_bridge import MemoryBridge, MemoryKind, MemoryRecord, get_bridge
 from src.harness.pev.executor import RecipeExecutor
 from src.harness.pev.metrics_collector import get_pev_metrics
 from src.harness.pev.parser import Recipe, RecipeParser
 from src.core.planner import PlanningContext, RecipePlanner
 from src.core.verifier import RecipeVerifier, VerificationReport
+
+logger = logging.getLogger(__name__)
 
 
 # B5: NLU integration — intent detection with B3 core
@@ -83,6 +89,8 @@ class PEVOrchestrator:
         self.memory = memory
         self._parser = RecipeParser()
         self._planner = RecipePlanner()
+        self._loop_controller = AutonomousLoopController()
+        self._failure_breaker = FailureCircuitBreaker()
 
     def run(self, recipe_or_goal: str | Path) -> PipelineResult:
         """Run a full PEV pipeline.
@@ -104,6 +112,46 @@ class PEVOrchestrator:
         try:
             recipe = self._resolve_recipe(recipe_or_goal)
             goal = (recipe.title or recipe.name or str(recipe_or_goal)).strip()
+
+            # Circuit breaker — skip goals whose breaker is OPEN
+            if not self._failure_breaker.can_attempt(goal):
+                bus = get_event_bus()
+                bus.emit(
+                    EventType.GOVERNANCE_BLOCKED,
+                    {"goal": goal, "reason": "circuit_open", "layer": "pev"},
+                )
+                return PipelineResult(
+                    success=False,
+                    pipeline_id=pipeline_id,
+                    goal=goal,
+                    steps_total=0,
+                    steps_passed=0,
+                    steps_failed=0,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                    error="circuit_open: goal blocked by failure circuit breaker",
+                    recipe=Recipe(name=goal, title=goal),
+                    verification_report=None,
+                )
+
+            # Loop controller — skip goals that have exceeded failure/replan limits
+            if self._loop_controller.should_stop_goal(goal):
+                bus = get_event_bus()
+                bus.emit(
+                    EventType.GOVERNANCE_BLOCKED,
+                    {"goal": goal, "reason": "goal_halted", "layer": "pev"},
+                )
+                return PipelineResult(
+                    success=False,
+                    pipeline_id=pipeline_id,
+                    goal=goal,
+                    steps_total=0,
+                    steps_passed=0,
+                    steps_failed=0,
+                    duration_ms=(time.perf_counter() - t0) * 1000,
+                    error="goal_halted: goal exceeded failure/replan limits",
+                    recipe=Recipe(name=goal, title=goal),
+                    verification_report=None,
+                )
 
             executor = RecipeExecutor(recipe)
             verifier = RecipeVerifier(strict_mode=True)
@@ -156,8 +204,8 @@ class PEVOrchestrator:
                 verification_report = self._build_summary_report(
                     recipe, passed, failed
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to build PEV summary report: %s", exc)
 
         memory_bridge = self.memory or get_bridge()
         try:
@@ -181,10 +229,20 @@ class PEVOrchestrator:
                     },
                 )
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to record PEV pipeline outcome to memory bridge: %s", exc)
 
-        success = error is None and failed == 0 and recipe is not None
+        # Record PEV outcome into loop controller and circuit breaker
+        pipeline_ok = error is None and failed == 0 and recipe is not None
+        if pipeline_ok:
+            self._loop_controller.record_success(goal)
+            self._failure_breaker.on_success(goal)
+        else:
+            self._loop_controller.record_failure(goal)
+            if error not in ("circuit_open", "goal_halted"):
+                self._failure_breaker.on_failure(goal)
+
+        success = pipeline_ok
 
         return PipelineResult(
             success=success,

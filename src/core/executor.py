@@ -21,6 +21,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from src.core.circuit_breaker import get_circuit_breaker
 from src.core.command_sanitizer import CommandSanitizer
 from src.core.parser import Recipe, RecipeStep
 from src.harness.pev.checkpoint import CheckpointStore, PipelineCheckpoint, _utc_now
@@ -58,6 +59,13 @@ class RecipeExecutor:
         self.console = Console()
         self._total_iterations: int = 0
         self._checkpoint_store = checkpoint_store
+        # G4 (Kongming): circuit breakers for external-service steps — LLM,
+        # API, and browse calls to a failing service are stopped instead of
+        # retried unboundedly. Mirrors the pattern proven in the harness PEV
+        # executor (src/harness/pev/executor.py).
+        self._llm_breaker = get_circuit_breaker("core-executor-llm", failure_threshold=3, recovery_timeout=30.0)
+        self._api_breaker = get_circuit_breaker("core-executor-api", failure_threshold=3, recovery_timeout=30.0)
+        self._browse_breaker = get_circuit_breaker("core-executor-browse", failure_threshold=3, recovery_timeout=30.0)
 
     def execute_step(self, step: RecipeStep) -> ExecutionResult:
         """Execute a single step.
@@ -215,15 +223,17 @@ class RecipeExecutor:
 
         client = get_client()
         if not client.is_available:
+            # G3: LLM offline is a failure, not success — mask-free so the
+            # orchestrator's failure handling and breakers see reality.
             self.console.print("[yellow]LLM offline — skipping step[/yellow]")
             return ExecutionResult(
-                exit_code=0,
+                exit_code=1,
                 stdout="[SKIPPED] LLM offline",
-                stderr="",
+                stderr="LLM offline",
                 metadata={"mode": "llm", "skipped": True},
             )
 
-        try:
+        def _call_llm():
             # Sanitize prompt before sending to LLM — prevent prompt injection
             prompt = self._sanitize_llm_prompt(step.description)
             system_prompt = step.params.get("system", "") if step.params else ""
@@ -235,7 +245,23 @@ class RecipeExecutor:
                 messages.append({"role": "system", "content": system_prompt})
             messages.append({"role": "user", "content": prompt})
 
-            response = client.chat(messages)
+            return client.chat(messages)
+
+        def _llm_fallback():
+            self.console.print(
+                "[yellow]LLM circuit open — step skipped (fallback)[/yellow]"
+            )
+            return ExecutionResult(
+                exit_code=1,
+                stdout="[SKIPPED] Circuit open",
+                stderr="LLM circuit open",
+                metadata={"mode": "llm", "circuit_open": True},
+            )
+
+        try:
+            response = self._llm_breaker.call(_call_llm, fallback=_llm_fallback)
+            if isinstance(response, ExecutionResult):
+                return response
             output = response.content[:2000]
             self.console.print(
                 Panel(
@@ -272,13 +298,14 @@ class RecipeExecutor:
         headers = step.params.get("headers", {}) if step.params else {}
 
         if not url:
+            # G3: a missing URL is a misconfiguration, not success.
             self.console.print(
                 "[yellow]No URL specified — skipping API step[/yellow]"
             )
             return ExecutionResult(
-                exit_code=0,
+                exit_code=1,
                 stdout="[SKIPPED] No URL",
-                stderr="",
+                stderr="No URL specified",
                 metadata={"mode": "api", "skipped": True},
             )
 
@@ -292,7 +319,6 @@ class RecipeExecutor:
                 stderr=f"SSRF blocked: {url}",
                 metadata={"mode": "api", "ssrf_blocked": True},
             )
-
 
         # Re-validate pinned IP immediately before request (defense-in-depth
         # against DNS rebinding: if DNS changed since validation, block it).
@@ -312,10 +338,24 @@ class RecipeExecutor:
                     )
         self.console.print(f"[cyan][API] {method}:[/cyan] {url}")
 
-        try:
-            response = req.request(
+        def _call_api():
+            return req.request(
                 method, url, json=body, headers=headers, timeout=30
             )
+
+        def _api_fallback():
+            self.console.print(
+                "[yellow]API circuit open — step skipped (fallback)[/yellow]"
+            )
+            return ExecutionResult(
+                exit_code=1,
+                stdout="[SKIPPED] Circuit open",
+                stderr="API circuit open",
+                metadata={"mode": "api", "circuit_open": True, "url": url},
+            )
+
+        try:
+            response = self._api_breaker.call(_call_api, fallback=_api_fallback)
             status_color = "green" if response.ok else "red"
             self.console.print(
                 f"[{status_color}]Status: {response.status_code}[/{status_color}]"
@@ -446,31 +486,52 @@ class RecipeExecutor:
 
         self.console.print(f"[cyan][Browse] {browse_action}:[/cyan] {url}")
 
-        try:
+        def _call_browse():
             from src.core.browser_agent import BrowserAgent
-
             agent = BrowserAgent()
+            if browse_action == "check":
+                return agent.check_status(url)
+            elif browse_action == "links":
+                return agent.get_links(url)
+            else:  # analyze
+                return agent.analyze_page(url)
+
+        def _browse_fallback():
+            self.console.print(
+                "[yellow]Browse circuit open — step skipped (fallback)[/yellow]"
+            )
+            return ExecutionResult(
+                exit_code=1,
+                stdout="[SKIPPED] Circuit open",
+                stderr="Browse circuit open",
+                metadata={"mode": "browse", "circuit_open": True, "url": url},
+            )
+
+        try:
+            result = self._browse_breaker.call(_call_browse, fallback=_browse_fallback)
 
             if browse_action == "check":
-                result = agent.check_status(url)
-                _status_color = "green" if result.success else "red"
-                output = f"HTTP {result.status_code} ({result.duration_ms:.0f}ms)"
+                _status_color = (
+                    "green" if getattr(result, "success", False) else "red"
+                )
+                output = f"HTTP {getattr(result, 'status_code', 0)} ({getattr(result, 'duration_ms', 0):.0f}ms)"
             elif browse_action == "links":
-                result = agent.get_links(url)
+                _links = getattr(result, "links", [])
                 output = (
-                    f"Found {len(result.links)} links:\n"
-                    + "\n".join(result.links[:10])
+                    f"Found {len(_links)} links:\n"
+                    + "\n".join(_links[:10])
                 )
             else:  # analyze
-                result = agent.analyze_page(url)
                 output = (
-                    f"Title: {result.title}\n"
-                    f"Status: {result.status_code}\n"
-                    f"Links: {len(result.links)}\n"
-                    f"Load Time: {result.load_time_ms:.0f}ms\n\n"
-                    f"{result.text_content[:500]}"
+                    f"Title: {getattr(result, 'title', '')}\n"
+                    f"Status: {getattr(result, 'status_code', 0)}\n"
+                    f"Links: {len(getattr(result, 'links', []))}\n"
+                    f"Load Time: {getattr(result, 'load_time_ms', 0):.0f}ms\n\n"
+                    f"{getattr(result, 'text_content', '')[:500]}"
                 )
-            _status_color = "green" if result.status_code < 400 else "red"
+            _status_color = (
+                "green" if getattr(result, "status_code", 0) < 400 else "red"
+            )
 
             self.console.print(
                 Panel(
@@ -482,7 +543,7 @@ class RecipeExecutor:
             )
 
             return ExecutionResult(
-                exit_code=0 if result.success else 1,
+                exit_code=0 if getattr(result, "success", False) else 1,
                 stdout=output,
                 stderr="",
                 metadata={

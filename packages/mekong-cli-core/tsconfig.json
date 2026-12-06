@@ -26,6 +26,7 @@
       "@openclaw/rd-engine/*": ["../rd-engine/dist/*"],
       "@openclaw/vc-governance/*": ["../vc-governance/src/*"],
       "@mekong/raas-sdk": ["../raas-sdk/src/index.ts"],
+      "@mekong/mekong-tasks": ["../mekong-tasks/src/index.ts"],
       "@openclaw/raas-marketplace": ["../raas-marketplace/dist/index.d.ts"]
     }
   },
