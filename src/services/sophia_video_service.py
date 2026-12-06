@@ -555,20 +555,13 @@ class SophiaVideoService:
         temp_file.write_text(payload, encoding="utf-8")
         temp_file.replace(job_file)
 
-    def get_job_status(self, job_id: str) -> VideoRenderResult:
-        """Look up job status by ID."""
-        cleaned_id = validate_job_id(job_id)
-        job_file = self.jobs_dir / f"{cleaned_id}.json"
-        if not job_file.exists():
-            msg = f"Sophia video job not found: {cleaned_id}"
-            raise FileNotFoundError(msg)
+    def get_job_status(self, job_id: str, tenant_id: str = "default") -> VideoRenderResult:
+        """Look up job status by ID.
 
-        raw = job_file.read_text(encoding="utf-8")
-        data = json.loads(raw)
-        return VideoRenderResult.model_validate(data)
-
-    def cancel_job(self, job_id: str) -> VideoRenderResult:
-        """Mark a job as cancelled if it is still in SUBMITTED or PROCESSING state."""
+        Enforces tenant scoping: only the tenant that owns the job may view it
+        (protects against IDOR — one tenant reading another tenant's job).
+        """
+        validate_identifier(tenant_id, "tenant ID")
         cleaned_id = validate_job_id(job_id)
         job_file = self.jobs_dir / f"{cleaned_id}.json"
         if not job_file.exists():
@@ -578,6 +571,33 @@ class SophiaVideoService:
         raw = job_file.read_text(encoding="utf-8")
         data = json.loads(raw)
         result = VideoRenderResult.model_validate(data)
+
+        if result.metadata.get("tenant_id") != tenant_id:
+            msg = f"Job '{cleaned_id}' does not belong to tenant '{tenant_id}'"
+            raise PermissionError(msg)
+
+        return result
+
+    def cancel_job(self, job_id: str, tenant_id: str = "default") -> VideoRenderResult:
+        """Mark a job as cancelled if it is still in SUBMITTED or PROCESSING state.
+
+        Enforces tenant scoping: only the tenant that owns the job may cancel it
+        (protects against IDOR — one tenant cancelling another tenant's job).
+        """
+        validate_identifier(tenant_id, "tenant ID")
+        cleaned_id = validate_job_id(job_id)
+        job_file = self.jobs_dir / f"{cleaned_id}.json"
+        if not job_file.exists():
+            msg = f"Sophia video job not found: {cleaned_id}"
+            raise FileNotFoundError(msg)
+
+        raw = job_file.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        result = VideoRenderResult.model_validate(data)
+
+        if result.metadata.get("tenant_id") != tenant_id:
+            msg = f"Job '{cleaned_id}' does not belong to tenant '{tenant_id}'"
+            raise PermissionError(msg)
 
         if result.status not in (JobStatus.SUBMITTED, JobStatus.PROCESSING):
             msg = f"Cannot cancel job '{cleaned_id}' in status '{result.status.value}'"

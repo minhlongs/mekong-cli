@@ -212,12 +212,18 @@ def list_jobs(
 @app.command(name="status")
 def job_status(
     job_id: str = typer.Argument(..., help="Sophia video job ID (e.g. sophia-xxx...)"),
+    account: str = typer.Option(
+        "default",
+        "--account",
+        "-a",
+        help="Sophia account / tenant ID (e.g. billwill.mentor)",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit result as JSON"),
 ) -> None:
-    """Show status of a video render *job_id*."""
+    """Show status of a video render *job_id* for *account*."""
     try:
         service = SophiaVideoService()
-        result = service.get_job_status(job_id)
+        result = service.get_job_status(job_id, tenant_id=account)
 
         if json_output:
             typer.echo(result.model_dump_json(indent=2, ensure_ascii=False))
@@ -253,12 +259,18 @@ def job_status(
 @app.command(name="cancel-job")
 def cancel_job(
     job_id: str = typer.Argument(..., help="Sophia video job ID to cancel"),
+    account: str = typer.Option(
+        "default",
+        "--account",
+        "-a",
+        help="Sophia account / tenant ID (e.g. billwill.mentor)",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Emit result as JSON"),
 ) -> None:
-    """Cancel a video render *job_id* (only if SUBMITTED or PROCESSING)."""
+    """Cancel a video render *job_id* (only if SUBMITTED or PROCESSING) for *account*."""
     try:
         service = SophiaVideoService()
-        result = service.cancel_job(job_id)
+        result = service.cancel_job(job_id, tenant_id=account)
 
         if json_output:
             typer.echo(result.model_dump_json(indent=2, ensure_ascii=False))
