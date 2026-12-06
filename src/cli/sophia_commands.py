@@ -337,10 +337,9 @@ def api_key_list(
     """List stored provider credentials (masked) for *account*."""
     try:
         vault = ScopedCredentialVault(owner="cli")
-        entries = vault.list_credentials(SOPHIA_PLUGIN_ID)
-        filtered = [e for e in entries if e.scope == account]
+        entries = vault.list_credentials(SOPHIA_PLUGIN_ID, scope=account)
 
-        if not filtered:
+        if not entries:
             console.print("[yellow]📭 No API keys stored for Sophia plugin[/yellow]")
             return
 
@@ -349,7 +348,7 @@ def api_key_list(
         table.add_column("Status", style="green")
         table.add_column("Stored At", style="dim")
 
-        for e in filtered:
+        for e in entries:
             masked = (e.api_key[:4] + "…" + e.api_key[-4:]) if len(e.api_key or "") > 8 else "****"
             table.add_row(
                 e.provider,
@@ -379,7 +378,7 @@ def api_key_revoke(
     """Revoke (delete) a stored provider API key for *account*."""
     try:
         vault = ScopedCredentialVault(owner="cli")
-        existed = vault.revoke(SOPHIA_PLUGIN_ID, provider)
+        existed = vault.revoke(SOPHIA_PLUGIN_ID, provider, scope=account)
         if existed:
             console.print(
                 f"[green]✅ API key revoked for provider '{provider}' (account: {account})[/green]"

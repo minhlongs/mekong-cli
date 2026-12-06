@@ -27,6 +27,7 @@ from pathlib import Path
 import re
 from typing import Any
 import uuid
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 import requests
@@ -39,6 +40,26 @@ logger = logging.getLogger(__name__)
 SOPHIA_PLUGIN_ID = "sophia"
 ELEVENLABS_PROVIDER = "elevenlabs"
 DID_PROVIDER = "did"
+
+# Allowlist of trusted CDN hostnames for artifact download (SSRF protection)
+TRUSTED_CDN_HOSTS = {
+    "cdn.sophia.mekongmind.com",
+    "api.d-id.com",
+    "producer.d-id.com",
+    "cdn.d-id.com",
+}
+
+
+def _is_trusted_url(url: str) -> bool:
+    """Return True only when *url* uses https and its host is on the allowlist."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = parsed.hostname or ""
+    return host in TRUSTED_CDN_HOSTS or host.endswith(".d-id.com")
 
 # Security allowlists for identifiers and input sanitization
 SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -532,15 +553,19 @@ class SophiaVideoService:
             # --- Live API path: ElevenLabs TTS + D-ID video generation ---
             audio_url = self._synthesize_voice(elevenlabs_key, request.script, request.voice_id)
             video_url = self._generate_video(did_key, audio_url, request.avatar_id, request.aspect_ratio.value)
-            # Download artifact to local storage for persistence
-            try:
-                resp = requests.get(video_url, timeout=30)
-                resp.raise_for_status()
-                artifact_path.write_bytes(resp.content)
-                local_artifact_path = str(artifact_path)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to download rendered artifact (%s), keeping CDN URL only", exc)
+            # Download artifact to local storage for persistence (SSRF-protected)
+            if not _is_trusted_url(video_url):
+                logger.warning("Untrusted video URL rejected for download: %s", video_url)
                 local_artifact_path = None
+            else:
+                try:
+                    resp = requests.get(video_url, timeout=30)
+                    resp.raise_for_status()
+                    artifact_path.write_bytes(resp.content)
+                    local_artifact_path = str(artifact_path)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to download rendered artifact (%s), keeping CDN URL only", exc)
+                    local_artifact_path = None
             metadata = {
                 "tenant_id": request.tenant_id,
                 "word_count": word_count,

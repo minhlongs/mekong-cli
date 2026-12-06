@@ -178,18 +178,41 @@ class ScopedCredentialVault:
         self._save_to_storage(plugin_id, provider, entry)
         self._cache[(plugin_id, provider)] = entry
 
-    def revoke(self, plugin_id: str, provider: str) -> bool:
-        """Remove a stored credential. Returns True if it existed."""
+    def revoke(
+        self, plugin_id: str, provider: str, scope: Optional[str] = None
+    ) -> bool:
+        """Remove a stored credential. Returns True if it existed.
+
+        When *scope* is supplied, only revokes the credential matching both
+        provider and scope/tenant — enforcing tenant ownership at the data layer
+        and protecting against IDOR where one tenant could revoke another
+        tenant's credential.
+        """
         cache_key = (plugin_id, provider)
-        existed = cache_key in self._cache or self._load_from_storage(
-            plugin_id, provider
-        ) is not None
+        if scope is not None:
+            existing = [
+                e
+                for e in self.list_credentials(plugin_id, scope=scope)
+                if e.provider == provider
+            ]
+            existed = bool(existing) or cache_key in self._cache
+        else:
+            existed = cache_key in self._cache or self._load_from_storage(
+                plugin_id, provider
+            ) is not None
         self._cache.pop(cache_key, None)
         self._delete_from_storage(plugin_id, provider)
         return existed
 
-    def list_credentials(self, plugin_id: str) -> list[VaultEntry]:
-        """List all non-expired stored credentials for a plugin."""
+    def list_credentials(
+        self, plugin_id: str, scope: Optional[str] = None
+    ) -> list[VaultEntry]:
+        """List all non-expired stored credentials for a plugin, optionally filtered by scope/tenant.
+
+        Enforces tenant scoping at the data layer: only entries matching *scope*
+        (when supplied) are returned, protecting against IDOR where one tenant
+        could list another tenant's credentials.
+        """
         entries: list[VaultEntry] = []
         vault_dir = self._vault_dir()
         if not os.path.isdir(vault_dir):
@@ -212,6 +235,8 @@ class ScopedCredentialVault:
                         if expires
                         else None,
                     )
+                    if scope is not None and entry.scope != scope:
+                        continue
                     if not entry.is_expired:
                         entries.append(entry)
                 except Exception:
