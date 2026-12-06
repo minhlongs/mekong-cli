@@ -59,6 +59,9 @@ class RecipePlanner:
     This is the PLAN phase of the Plan-Execute-Verify pattern.
     """
 
+    # Maximum number of replan attempts per failed branch before giving up.
+    MAX_REPLAN_ATTEMPTS: int = 3
+
     # Keyword → agent mapping for smart routing
     AGENT_KEYWORDS: Dict[str, List[str]] = {
         "git": ["git", "commit", "branch", "merge", "rebase", "diff", "log", "push", "pull", "clone", "stash"],
@@ -546,6 +549,7 @@ Example: [{{"title": "Setup", "description": "npm install", "dependencies": []}}
         recipe: Recipe,
         failed_step_order: int,
         error_context: str = "",
+        max_replan_attempts: int | None = None,
     ) -> Recipe:
         """
         Re-plan only the failed branch of a DAG.
@@ -557,10 +561,25 @@ Example: [{{"title": "Setup", "description": "npm install", "dependencies": []}}
             recipe: Original recipe.
             failed_step_order: Order of the step that failed.
             error_context: Error message or context from the failure.
+            max_replan_attempts: Maximum number of replan attempts allowed
+                for this recipe (defaults to ``self.MAX_REPLAN_ATTEMPTS``).
+                When the limit is reached the recipe is returned unchanged.
 
         Returns:
             New recipe with the failed branch re-planned.
         """
+        limit = max_replan_attempts if max_replan_attempts is not None else self.MAX_REPLAN_ATTEMPTS
+
+        replanned_count = int(recipe.metadata.get("replanned_count", 0) or 0)
+        if replanned_count >= limit:
+            logger.warning(
+                "[PLANNER] Replan limit reached (%d/%d) for step %d — rejecting replan",
+                replanned_count,
+                limit,
+                failed_step_order,
+            )
+            return recipe
+
         # Identify downstream steps that depend on the failed step
         failed_and_downstream = {failed_step_order}
         changed = True
@@ -644,6 +663,7 @@ Example: [{{"title": "Setup", "description": "npm install", "dependencies": []}}
         recipe.steps = sorted(kept_steps, key=lambda s: s.order)
         recipe.metadata["replanned"] = True
         recipe.metadata["replanned_step"] = failed_step_order
+        recipe.metadata["replanned_count"] = replanned_count + 1
 
         return recipe
 

@@ -9,12 +9,17 @@ Coordinates NLU, Memory, Router, Orchestrator, Learner, RecipeGen,
 Governance, Reflection, and WorldModel.
 """
 
+import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 from .event_bus import EventType, get_event_bus
+from .failure_circuit_breaker import FailureCircuitBreaker
 from .governance import ActionClass, AuditEntry, Governance, GovernanceDecision
+from .autonomous_loop_controller import AutonomousLoopController
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -85,6 +90,8 @@ class AutonomousEngine:
         self._world_model: Optional[Any] = None  # AGI v2
         self._consciousness_history: List[ConsciousnessReport] = []
         self._decision_traces: List[DecisionTrace] = []
+        self._loop_controller = AutonomousLoopController()
+        self._failure_breaker = FailureCircuitBreaker()
         self._init_subsystems()
 
     def _init_subsystems(self) -> None:
@@ -163,14 +170,36 @@ class AutonomousEngine:
             result.decision_trace = trace
             return result
 
+        # Circuit breaker — block goals whose breaker is OPEN
+        if not self._failure_breaker.can_attempt(goal):
+            result.result_status = "circuit_open"
+            trace.result = "circuit_open"
+            result.decision_trace = trace
+            self.governance.record_audit(
+                AuditEntry(
+                    goal=goal,
+                    action_class="review_required",
+                    approved=False,
+                    result="circuit_open",
+                )
+            )
+            return result
+
+        # Loop controller — stop goals that have exceeded failure/replan limits
+        if self._loop_controller.should_stop_goal(goal):
+            result.result_status = "goal_halted"
+            trace.result = "goal_halted"
+            result.decision_trace = trace
+            return result
+
         # AGI v2: Take world snapshot before execution
         world_before = None
         if self._world_model:
             try:
                 world_before = self._world_model.snapshot()
                 trace.world_state_summary = self._world_model.get_context_summary()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("World model snapshot failed for goal '%s': %s", goal, exc)
 
         # NLU classification
         if self._nlu:
@@ -178,8 +207,8 @@ class AutonomousEngine:
                 intent_result = self._nlu.classify(goal)
                 trace.intent_classified = intent_result.intent.value
                 trace.confidence = intent_result.confidence
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("NLU classification failed for goal '%s': %s", goal, exc)
 
         # Governance check
         decision = self.governance.classify(goal)
@@ -226,8 +255,8 @@ class AutonomousEngine:
             try:
                 strategy = self._reflection.get_strategy_suggestion(goal)
                 trace.strategy_used = strategy
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Reflection strategy suggestion failed for goal '%s': %s", goal, exc)
 
         # Execute via orchestrator
         if self.orchestrator:
@@ -257,8 +286,8 @@ class AutonomousEngine:
             try:
                 patterns = self._learner.analyze_failures()
                 result.patterns_detected = len(patterns)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Learner failure analysis failed for goal '%s': %s", goal, exc)
 
         # Generate recipe on success
         if self._recipe_gen and self._memory and result.result_status == "success":
@@ -269,8 +298,8 @@ class AutonomousEngine:
                 if recipe.valid:
                     self._recipe_gen.save_recipe(recipe)
                     result.recipe_generated = True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Recipe generation failed for goal '%s': %s", goal, exc)
 
         # AGI v2: Post-task reflection
         if self._reflection and result.executed:
@@ -283,8 +312,8 @@ class AutonomousEngine:
                 )
                 result.reflection_summary = reflection.lesson_learned
                 trace.reflection_summary = reflection.lesson_learned
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Reflection failed for goal '%s': %s", goal, exc)
 
         # AGI v2: Take world snapshot after and compute diff
         if self._world_model and world_before:
@@ -294,6 +323,15 @@ class AutonomousEngine:
                 result.world_diff_summary = world_diff.summary()
             except Exception:
                 pass
+
+        # Record loop-controller / circuit-breaker outcome
+        if result.result_status == "success":
+            self._loop_controller.record_success(goal)
+            self._failure_breaker.on_success(goal)
+        elif result.result_status in ("failed", "error", "circuit_open", "goal_halted"):
+            self._loop_controller.record_failure(goal)
+            if result.result_status not in ("circuit_open", "goal_halted"):
+                self._failure_breaker.on_failure(goal)
 
         # Audit
         trace.result = result.result_status
@@ -396,6 +434,24 @@ class AutonomousEngine:
     def get_decision_traces(self, limit: int = 10) -> List[DecisionTrace]:
         """Return recent decision traces for explainability."""
         return self._decision_traces[-limit:]
+
+    def get_goal_health(self, goal: str) -> dict:
+        """Return per-goal health from loop controller and circuit breaker.
+
+        Keys: consecutive_failures, replan_attempts, last_failure_at,
+        last_success_at, circuit_state, breaker_trips.
+        """
+        tracker = self._loop_controller.get_tracker(goal)
+        health = self._failure_breaker.get_health(goal)
+        return {
+            "goal": goal,
+            "consecutive_failures": tracker.consecutive_failures if tracker else 0,
+            "replan_attempts": tracker.replan_attempts if tracker else 0,
+            "last_failure_at": tracker.last_failure_at if tracker else 0.0,
+            "last_success_at": tracker.last_success_at if tracker else 0.0,
+            "circuit_state": health.state.value if health else "closed",
+            "breaker_trips": health.trips if health else 0,
+        }
 
     def is_halted(self) -> bool:
         """Check if engine is halted."""

@@ -139,16 +139,24 @@ class TestExecuteWithoutGovernance:
 # ---------------------------------------------------------------------------
 
 class TestExecuteRetryGate:
-    def test_execute_blocks_after_max_retries(self):
+    def test_execute_does_not_leak_repair_state_across_tasks(self):
+        """Per-task repair budget: a failure in task A must not starve task B.
+
+        There is no instance-level ``_repair_count`` gate in ``execute()`` any
+        more — each task gets its own repair counter inside ``_run_task_loop``.
+        """
         runtime = MekongCoreRuntimeImpl(
             dispatcher=_FakeDispatcher(),
             tool_registry=_FakeToolRegistry(),
         )
-        runtime._repair_count = 3
-        task = _make_task(description="anything")
-        result = runtime.execute(task)
-        assert result.error is not None
-        assert "max repair retries" in result.error.lower()
+        task_a = _make_task(description="task a")
+        task_b = _make_task(description="task b")
+        result_a = runtime.execute(task_a)
+        result_b = runtime.execute(task_b)
+        assert result_a.error is None
+        assert result_b.error is None
+        # No cross-task repair state exists on the instance.
+        assert not hasattr(runtime, "_repair_count")
 
 
 # ---------------------------------------------------------------------------
@@ -187,31 +195,23 @@ class TestExecuteCostGate:
 # ---------------------------------------------------------------------------
 
 class TestRepairRetryLimit:
-    def test_repair_increments_count(self):
-        runtime = MekongCoreRuntimeImpl(
-            dispatcher=_FakeDispatcher(),
-            tool_registry=_FakeToolRegistry(),
-        )
-        assert runtime._repair_count == 0
-        runtime.repair(_fail_verification())
-        assert runtime._repair_count == 1
-        runtime.repair(_fail_verification())
-        assert runtime._repair_count == 2
+    def test_repair_is_stateless_no_instance_count(self):
+        """repair() is now stateless — no instance-level ``_repair_count``.
 
-    def test_repair_aborts_after_max_retries(self):
+        The per-goal repair budget lives in ``_run_task_loop`` (per-task
+        counter capped at ``_MAX_REPAIR_ATTEMPTS``), so a failure in one task
+        never starves a later task's self-healing.
+        """
         runtime = MekongCoreRuntimeImpl(
             dispatcher=_FakeDispatcher(),
             tool_registry=_FakeToolRegistry(),
         )
-        # Exhaust 3 retries
-        runtime.repair(_fail_verification())
-        runtime.repair(_fail_verification())
-        runtime.repair(_fail_verification())
-        assert runtime._repair_count == 3
-        # 4th call should abort
-        action = runtime.repair(_fail_verification())
-        assert action.strategy == RepairStrategy.ESCALATE
-        assert runtime._repair_count == 3  # not incremented past limit
+        assert not hasattr(runtime, "_repair_count")
+        # Calling repair() repeatedly never escalates on its own — it only
+        # classifies the strategy for the given verification.
+        for _ in range(10):
+            action = runtime.repair(_fail_verification())
+            assert action.strategy in (RepairStrategy.RETRY, RepairStrategy.FALLBACK)
 
     def test_repair_returns_retry_for_retriable_errors(self):
         runtime = MekongCoreRuntimeImpl(

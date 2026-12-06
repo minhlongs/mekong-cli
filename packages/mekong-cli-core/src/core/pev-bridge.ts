@@ -52,10 +52,18 @@ export class PEVBridge extends EventEmitter {
     this.emit('plan_start', goal);
     const client = requireCloudClient();
     const complexity = this.classify(goal);
-    const mission = await client.missions.submit({
+    const submission = await client.missions.submit({
       goal,
       complexity,
     });
+    const mission: Mission = {
+      id: submission.id,
+      mission_id: submission.id,
+      goal,
+      status: submission.status,
+      complexity,
+      credits_cost: submission.credits_cost,
+    };
     this.emit('plan_done', mission.id);
     return mission;
   }
@@ -129,7 +137,7 @@ function buildResult(mission: Mission, retries: number): PEVResult {
     mission_id: mission.id,
     status: mission.status,
     outputs: mission.result ?? null,
-    credits_used: mission.credits_cost,
+    credits_used: mission.credits_cost ?? 0,
     retries,
   };
 }

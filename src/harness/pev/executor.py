@@ -14,11 +14,14 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from src.core.autonomous_loop_controller import AutonomousLoopController
 from src.core.circuit_breaker import get_circuit_breaker
+from src.core.command_sanitizer import CommandSanitizer
 from src.core.crash_detector import CrashPatternDetector
+from src.core.event_bus import EventType, get_event_bus
+from src.core.failure_circuit_breaker import FailureCircuitBreaker
 from src.core.retry import ExponentialBackoff, call_with_retry
 
-from src.core.command_sanitizer import CommandSanitizer
 from .parser import Recipe, RecipeStep
 from src.harness.pev.checkpoint import CheckpointStore, PipelineCheckpoint, _utc_now  # noqa: F401
 from src.core.verifier import ExecutionResult
@@ -46,6 +49,8 @@ class RecipeExecutor:
         self.console = Console()
         self._total_iterations: int = 0
         self._checkpoint_store = checkpoint_store
+        self._loop_controller = AutonomousLoopController()
+        self._failure_breaker = FailureCircuitBreaker()
         # C3 self-healing: exponential backoff, circuit breakers, crash detector.
         self._backoff: ExponentialBackoff = ExponentialBackoff(
             initial=1.0, max_delay=30.0, factor=2.0,
@@ -60,6 +65,15 @@ class RecipeExecutor:
             "pev-browse", failure_threshold=3, recovery_timeout=30.0,
         )
         self._crash_detector: CrashPatternDetector | None = CrashPatternDetector()
+
+    def _record_outcome(self, exit_code: int) -> None:
+        """Record step outcome into loop controller and circuit breaker."""
+        goal = self.recipe.name or self.recipe.title or "recipe"
+        if exit_code == 0:
+            self._loop_controller.record_success(goal)
+            self._failure_breaker.on_success(goal)
+        else:
+            self._loop_controller.record_failure(goal)
 
     def execute_step(self, step: RecipeStep) -> ExecutionResult:
         """
@@ -85,6 +99,32 @@ class RecipeExecutor:
                     "iteration_cap_hit": True,
                     "total_iterations": self._total_iterations,
                 },
+            )
+
+        goal = self.recipe.name or self.recipe.title or "recipe"
+        if not self._failure_breaker.can_attempt(goal):
+            bus = get_event_bus()
+            bus.emit(
+                EventType.GOVERNANCE_BLOCKED,
+                {"goal": goal, "reason": "circuit_open", "layer": "executor"},
+            )
+            return ExecutionResult(
+                exit_code=1,
+                stdout="",
+                stderr="circuit_open: goal blocked by failure circuit breaker",
+                metadata={"mode": "shell", "circuit_open": True, "goal": goal},
+            )
+        if self._loop_controller.should_stop_goal(goal):
+            bus = get_event_bus()
+            bus.emit(
+                EventType.GOVERNANCE_BLOCKED,
+                {"goal": goal, "reason": "goal_halted", "layer": "executor"},
+            )
+            return ExecutionResult(
+                exit_code=1,
+                stdout="",
+                stderr="goal_halted: goal exceeded failure/replan limits",
+                metadata={"mode": "shell", "goal_halted": True, "goal": goal},
             )
 
         self.console.print(
@@ -144,6 +184,7 @@ class RecipeExecutor:
             )
             self._checkpoint_store.save(checkpoint)
 
+        self._record_outcome(result.exit_code)
         return result
 
     def _execute_llm_step(self, step: RecipeStep) -> ExecutionResult:

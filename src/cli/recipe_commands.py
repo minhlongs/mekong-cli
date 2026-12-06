@@ -17,7 +17,17 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
+from src.core.autonomous_loop_controller import AutonomousLoopController
+from src.core.failure_circuit_breaker import FailureCircuitBreaker
+
 console = Console()
+
+# Autonomy loop guard (AUTONOMY_GAPS #12): per-goal circuit breaker +
+# loop controller shared across `mekong recipe run` invocations within the
+# same CLI process. Fresh instances allow a first attempt; a tripped breaker
+# or halted goal short-circuits before any execution happens.
+_loop_controller = AutonomousLoopController()
+_failure_breaker = FailureCircuitBreaker()
 
 
 def register_recipe_commands(app: typer.Typer) -> None:
@@ -88,8 +98,28 @@ def register_recipe_commands(app: typer.Typer) -> None:
             found = registry.get_recipe(recipe)
             if found:
                 try:
+                    goal = found.name if hasattr(found, "name") else str(found)
+                    if not _failure_breaker.can_attempt(goal):
+                        console.print(
+                            "[bold red]❌ Execution Blocked:[/bold red] "
+                            f"goal '{goal}' blocked by failure circuit breaker"
+                        )
+                        raise typer.Exit(code=1)
+                    if _loop_controller.should_stop_goal(goal):
+                        console.print(
+                            "[bold red]❌ Execution Blocked:[/bold red] "
+                            f"goal '{goal}' exceeded failure/replan limits"
+                        )
+                        raise typer.Exit(code=1)
+
                     executor = RecipeExecutor(found)
                     success = executor.run()
+                    if success:
+                        _loop_controller.record_success(goal)
+                        _failure_breaker.on_success(goal)
+                    else:
+                        _loop_controller.record_failure(goal)
+                        _failure_breaker.on_failure(goal)
                     if not success:
                         raise typer.Exit(code=1)
                     return
@@ -105,8 +135,28 @@ def register_recipe_commands(app: typer.Typer) -> None:
         try:
             parser = RecipeParser()
             parsed_recipe = parser.parse(recipe_path)
+            goal = parsed_recipe.name if hasattr(parsed_recipe, "name") else str(parsed_recipe)
+            if not _failure_breaker.can_attempt(goal):
+                console.print(
+                    "[bold red]❌ Execution Blocked:[/bold red] "
+                    f"goal '{goal}' blocked by failure circuit breaker"
+                )
+                raise typer.Exit(code=1)
+            if _loop_controller.should_stop_goal(goal):
+                console.print(
+                    "[bold red]❌ Execution Blocked:[/bold red] "
+                    f"goal '{goal}' exceeded failure/replan limits"
+                )
+                raise typer.Exit(code=1)
+
             executor = RecipeExecutor(parsed_recipe)
             success = executor.run()
+            if success:
+                _loop_controller.record_success(goal)
+                _failure_breaker.on_success(goal)
+            else:
+                _loop_controller.record_failure(goal)
+                _failure_breaker.on_failure(goal)
             if not success:
                 raise typer.Exit(code=1)
         except Exception as e:

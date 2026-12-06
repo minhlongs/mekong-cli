@@ -303,13 +303,45 @@ _INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u200e\u200f\u202a\u
 _CHAINING_RE = re.compile(r"[;&|]|\n")
 
 
+def _strip_quoted_segments(command: str) -> str:
+    """Return *command* with single- and double-quoted segments removed.
+
+    Chaining characters inside string literals (e.g. ``echo "a; b"``) are
+    data, not shell operators, so they should not trigger the command
+    chaining pre-filter. This keeps commands like ``git commit -m "fix; done"``
+    safe while still blocking ``ls; rm -rf /tmp`` outside quotes.
+    """
+    result = []
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            # Skip to closing quote (handle backslash escapes)
+            while i < n and command[i] != quote:
+                if command[i] == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            if i < n:
+                i += 1  # consume closing quote
+        else:
+            result.append(ch)
+            i += 1
+    return "".join(result)
+
+
 def _has_command_chaining(command: str) -> bool:
     """Return True if the command contains chaining characters.
 
     Checks for ; && || | and literal newlines that allow chaining
     multiple commands. This is a fast pre-filter before regex matching.
+    Characters inside single- or double-quoted segments are ignored.
     """
-    if _CHAINING_RE.search(command):
+    scan_target = _strip_quoted_segments(command)
+    if _CHAINING_RE.search(scan_target):
         return True
     return False
 

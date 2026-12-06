@@ -35,12 +35,12 @@ export function registerCloudAuthCommand(program: Command): void {
         }
         saveCredentials({
           jwt: data.token,
-          email: data.tenant.email,
-          tenantId: data.tenant.id,
+          email: data.tenant?.email,
+          tenantId: data.tenant?.id,
           baseUrl: GATEWAY,
         });
         success(`Account created! ${data.credits} free MCU credits.`);
-        info(`Tenant ID: ${data.tenant.id}`);
+        info(`Tenant ID: ${data.tenant?.id}`);
         info(`Credentials saved to ~/.mekong/credentials.json`);
       } catch (err) {
         showError(err instanceof Error ? err.message : 'Network error');
