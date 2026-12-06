@@ -130,7 +130,14 @@ class ScopedCredentialVault:
     def resolve(self, plugin_id: str, provider: str) -> Optional[str]:
         """Resolve API key for plugin/provider pair.
 
-        None if not found.
+        Always reads persistent storage so keys added via the Sophia UI (or any
+        other writer to ~/.mekong/vault/) are discovered automatically — no
+        separate ``api-key-store`` step is required.
+
+        Resolution order:
+        1. Env var override (highest priority)
+        2. Instance cache (fast path for same-session store/resolve)
+        3. Persistent storage (always consulted, not gated by feature flag)
         """
         # 1. Env var override (highest priority, always bypass vault)
         env_key = self.env_key_name(plugin_id, provider)
@@ -144,12 +151,11 @@ class ScopedCredentialVault:
         if cached and not cached.is_expired:
             return cached.api_key
 
-        # 3. Persistent storage (only when feature flag is on)
-        if self.is_enabled():
-            entry = self._load_from_storage(plugin_id, provider)
-            if entry and not entry.is_expired:
-                self._cache[cache_key] = entry
-                return entry.api_key
+        # 3. Persistent storage (always consulted — keys written by UI are visible)
+        entry = self._load_from_storage(plugin_id, provider)
+        if entry and not entry.is_expired:
+            self._cache[cache_key] = entry
+            return entry.api_key
 
         # 4. No key found — None is correct; global env is handled by provider_adapter
         return None
@@ -244,3 +250,39 @@ class ScopedCredentialVault:
         except OSError:
             pass
         return entries
+
+    def list_all_credentials(self) -> dict[str, list[VaultEntry]]:
+        """List all non-expired credentials across all plugins and providers.
+
+        Returns a mapping of ``{plugin_id: [entries]}``. Used for auto-discovery
+        so the CLI can surface already-stored keys without a manual store step.
+        """
+        results: dict[str, list[VaultEntry]] = {}
+        vault_dir = self._vault_dir()
+        if not os.path.isdir(vault_dir):
+            return results
+        prefix = f"{self._VAULT_PREFIX}."
+        try:
+            for filename in os.listdir(vault_dir):
+                if not filename.startswith(prefix):
+                    continue
+                filepath = os.path.join(vault_dir, filename)
+                try:
+                    with open(filepath, "r") as f:
+                        data = json.load(f)
+                    plugin_id = filename[len(prefix):].split(".")[0]
+                    entry = VaultEntry(
+                        provider=data["provider"],
+                        api_key=data["api_key"],
+                        scope=data.get("scope"),
+                        expires_at=datetime.fromisoformat(data["expires_at"])
+                        if data.get("expires_at")
+                        else None,
+                    )
+                    if not entry.is_expired:
+                        results.setdefault(plugin_id, []).append(entry)
+                except Exception:
+                    continue
+        except OSError:
+            pass
+        return results
