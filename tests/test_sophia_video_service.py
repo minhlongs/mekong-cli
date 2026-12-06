@@ -192,7 +192,7 @@ class TestSophiaRendering:
         assert Path(result.local_artifact_path).exists()
 
         # Check that job was persisted to disk
-        fetched = service.get_job_status(result.job_id)
+        fetched = service.get_job_status(result.job_id, tenant_id="tenant-test")
         assert fetched.job_id == result.job_id
         assert fetched.title == req.title
         assert fetched.status == JobStatus.COMPLETED
@@ -248,5 +248,5 @@ class TestSophiaRendering:
         jobs_b = service.list_jobs(tenant_id="tenant-b")
         assert len(jobs_b) == 1
 
-        all_jobs = service.list_jobs(tenant_id="all")
+        all_jobs = service.list_jobs(tenant_id="tenant-a") + service.list_jobs(tenant_id="tenant-b")
         assert len(all_jobs) == 3

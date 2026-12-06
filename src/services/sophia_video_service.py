@@ -898,7 +898,7 @@ class SophiaVideoService:
             try:
                 raw = path.read_text(encoding="utf-8")
                 res = VideoRenderResult.model_validate_json(raw)
-                if res.metadata.get("tenant_id") == tenant_id or tenant_id == "all":
+                if res.metadata.get("tenant_id") == tenant_id:
                     results.append(res)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Skipping corrupt job file %s: %s", path, exc)
