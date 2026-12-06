@@ -596,8 +596,12 @@ class SophiaVideoService:
 
         # Resolve API keys from scoped credential vault (UI-added keys take effect)
         vault = ScopedCredentialVault(owner="cli")
-        elevenlabs_key = vault.resolve(SOPHIA_PLUGIN_ID, ELEVENLABS_PROVIDER) or os.getenv("ELEVENLABS_API_KEY")
-        did_key = vault.resolve(SOPHIA_PLUGIN_ID, DID_PROVIDER) or os.getenv("DID_API_KEY")
+        elevenlabs_key = vault.resolve(
+            SOPHIA_PLUGIN_ID, ELEVENLABS_PROVIDER, scope=request.tenant_id
+        ) or os.getenv("ELEVENLABS_API_KEY")
+        did_key = vault.resolve(
+            SOPHIA_PLUGIN_ID, DID_PROVIDER, scope=request.tenant_id
+        ) or os.getenv("DID_API_KEY")
         credentials_present = bool(elevenlabs_key and did_key)
 
         # Decide execution mode: live API render when credentials present & not forced dry-run

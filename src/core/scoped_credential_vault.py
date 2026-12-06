@@ -37,7 +37,7 @@ class ScopedCredentialVault:
 
     def __init__(self, owner: str = "cli") -> None:
         self._owner = owner
-        self._cache: dict[tuple[str, str], VaultEntry] = {}
+        self._cache: dict[tuple[str, str, Optional[str]], VaultEntry] = {}
 
     # ------------------------------------------------------------------
     # Class-level helpers
@@ -127,15 +127,22 @@ class ScopedCredentialVault:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
-    def resolve(self, plugin_id: str, provider: str) -> Optional[str]:
-        """Resolve API key for plugin/provider pair.
+    def resolve(
+        self, plugin_id: str, provider: str, scope: Optional[str] = None
+    ) -> Optional[str]:
+        """Resolve API key for plugin/provider pair, optionally scoped to a tenant.
 
         Always reads persistent storage so keys added via the Sophia UI (or any
         other writer to ~/.mekong/vault/) are discovered automatically — no
         separate ``api-key-store`` step is required.
 
+        When *scope* is supplied, only a credential whose stored scope matches
+        is returned — enforcing tenant isolation at the data layer and
+        protecting against IDOR where one tenant could reuse another tenant's
+        paid API key.
+
         Resolution order:
-        1. Env var override (highest priority)
+        1. Env var override (highest priority, always bypass vault)
         2. Instance cache (fast path for same-session store/resolve)
         3. Persistent storage (always consulted, not gated by feature flag)
         """
@@ -146,14 +153,18 @@ class ScopedCredentialVault:
             return env_val
 
         # 2. Instance cache (fast path for same-session store/resolve)
-        cache_key = (plugin_id, provider)
+        cache_key = (plugin_id, provider, scope)
         cached = self._cache.get(cache_key)
         if cached and not cached.is_expired:
+            if scope is not None and cached.scope != scope:
+                return None
             return cached.api_key
 
         # 3. Persistent storage (always consulted — keys written by UI are visible)
         entry = self._load_from_storage(plugin_id, provider)
         if entry and not entry.is_expired:
+            if scope is not None and entry.scope != scope:
+                return None
             self._cache[cache_key] = entry
             return entry.api_key
 
@@ -182,7 +193,7 @@ class ScopedCredentialVault:
             expires_at=expires_at,
         )
         self._save_to_storage(plugin_id, provider, entry)
-        self._cache[(plugin_id, provider)] = entry
+        self._cache[(plugin_id, provider, scope)] = entry
 
     def revoke(
         self, plugin_id: str, provider: str, scope: Optional[str] = None
@@ -194,7 +205,7 @@ class ScopedCredentialVault:
         and protecting against IDOR where one tenant could revoke another
         tenant's credential.
         """
-        cache_key = (plugin_id, provider)
+        cache_key = (plugin_id, provider, scope)
         if scope is not None:
             existing = [
                 e

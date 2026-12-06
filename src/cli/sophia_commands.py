@@ -332,7 +332,7 @@ def api_key_store(
         vault.store(SOPHIA_PLUGIN_ID, provider, api_key, scope=account)
         console.print(
             f"[green]✅ API key stored for provider '{provider}' (account: {account})[/green]\n"
-            f"[dim]Key is encrypted at rest in ~/.mekong/vault/ and never logged.[/dim]"
+            f"[dim]Key is stored in ~/.mekong/vault/ for account {account} and never logged.[/dim]"
         )
     except typer.Exit:
         raise
