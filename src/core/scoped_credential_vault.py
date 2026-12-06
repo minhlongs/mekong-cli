@@ -251,12 +251,23 @@ class ScopedCredentialVault:
             pass
         return entries
 
-    def list_all_credentials(self) -> dict[str, list[VaultEntry]]:
-        """List all non-expired credentials across all plugins and providers.
+    def list_all_credentials(
+        self,
+        scope: Optional[str] = None,
+        plugin_id: Optional[str] = None,
+    ) -> dict[str, list[VaultEntry]]:
+        """List non-expired credentials within a scope/plugin.
 
-        Returns a mapping of ``{plugin_id: [entries]}``. Used for auto-discovery
-        so the CLI can surface already-stored keys without a manual store step.
+        Enforces tenant scoping at the data layer so a caller only receives
+        credentials within their own scope — protects against IDOR where one
+        tenant could list another tenant's credentials.
+
+        Args:
+            scope: Required tenant/account scope to filter credentials.
+            plugin_id: Optional plugin id to narrow results to one plugin.
         """
+        if scope is None:
+            return {}
         results: dict[str, list[VaultEntry]] = {}
         vault_dir = self._vault_dir()
         if not os.path.isdir(vault_dir):
@@ -270,7 +281,9 @@ class ScopedCredentialVault:
                 try:
                     with open(filepath, "r") as f:
                         data = json.load(f)
-                    plugin_id = filename[len(prefix):].split(".")[0]
+                    file_plugin_id = filename[len(prefix):].split(".")[0]
+                    if plugin_id is not None and file_plugin_id != plugin_id:
+                        continue
                     entry = VaultEntry(
                         provider=data["provider"],
                         api_key=data["api_key"],
@@ -279,8 +292,10 @@ class ScopedCredentialVault:
                         if data.get("expires_at")
                         else None,
                     )
+                    if entry.scope != scope:
+                        continue
                     if not entry.is_expired:
-                        results.setdefault(plugin_id, []).append(entry)
+                        results.setdefault(file_plugin_id, []).append(entry)
                 except Exception:
                     continue
         except OSError:
