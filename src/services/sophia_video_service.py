@@ -540,26 +540,38 @@ class SophiaVideoService:
 
         return True, None
 
-    def _deduct_mcu(self, tenant_id: str, mcu_cost: int, mission_id: str) -> bool:
-        """Deduct MCU credits for tenant. Returns True if successful or billing disabled."""
+    def _deduct_mcu(
+        self, tenant_id: str, mcu_cost: int, mission_id: str, dry_run: bool = False
+    ) -> None:
+        """Deduct MCU credits for tenant. Raises ValueError if insufficient balance.
+
+        Fail-closed: in live render mode, insufficient MCU blocks the job before
+        any provider API is called — user is never charged for a render that
+        cannot complete.
+        """
         if not self.enable_billing:
-            return True
+            return
 
         try:
             from src.core.mcu_billing import MCUBilling
 
             billing = MCUBilling()
-            # If tenant doesn't exist, we add credits in dry-run/test mode
             balance = billing.get_balance(tenant_id)
             if balance < mcu_cost:
-                # In non-production/dry-run, credit tenant if missing
-                billing.add_credits(tenant_id, 1000, "Initial Sophia Video seed allocation")
+                if dry_run:
+                    # In non-production/dry-run, credit tenant if missing
+                    billing.add_credits(tenant_id, 1000, "Initial Sophia Video seed allocation")
+                else:
+                    raise ValueError(
+                        f"Insufficient MCU balance: {balance} < {mcu_cost} required"
+                    )
 
-            result = billing.deduct(tenant_id, complexity="standard", mission_id=mission_id)
-            return result.success
+            billing.deduct(tenant_id, complexity="standard", mission_id=mission_id)
+        except ValueError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning("MCU deduction failed (%s), proceeding in fallback mode.", exc)
-            return True
+            logger.warning("MCU deduction failed (%s)", exc)
+            raise
 
     def render_video(self, request: VideoRenderRequest) -> VideoRenderResult:
         """Execute or schedule video rendering pipeline."""
@@ -632,8 +644,48 @@ class SophiaVideoService:
                 self._save_job(result)
                 return result
 
-        # MCU Billing deduction
-        self._deduct_mcu(request.tenant_id, mcu_cost, mission_id=job_id)
+        # MCU Billing deduction (fail-closed: insufficient balance blocks live render)
+        try:
+            self._deduct_mcu(
+                request.tenant_id, mcu_cost, mission_id=job_id, dry_run=request.dry_run
+            )
+        except ValueError as exc:
+            render_error = str(exc)
+            video_url = None
+            local_artifact_path = None
+            status = JobStatus.FAILED
+            completed_at = datetime.now(timezone.utc).isoformat()
+
+            result = VideoRenderResult(
+                job_id=job_id,
+                title=request.title,
+                status=status,
+                progress=0,
+                video_url=None,
+                local_artifact_path=None,
+                duration_seconds=est_duration,
+                credits_used=0,
+                aspect_ratio=request.aspect_ratio.value,
+                template=request.template,
+                avatar_id=request.avatar_id,
+                voice_id=request.voice_id,
+                design_dna_applied=request.design_dna_name if dna_styling else None,
+                created_at=now_utc,
+                completed_at=completed_at,
+                error=render_error,
+                metadata={
+                    "tenant_id": request.tenant_id,
+                    "word_count": word_count,
+                    "dry_run": request.dry_run,
+                    "subtitles": request.subtitles_enabled,
+                    "dna_styling": dna_styling or {},
+                    "mode": "dry-run" if request.dry_run else "offline",
+                    "providers": [],
+                    "insufficient_mcu": True,
+                },
+            )
+            self._save_job(result)
+            return result
 
         # Generate artifact paths
         artifact_filename = f"{job_id}.mp4"
