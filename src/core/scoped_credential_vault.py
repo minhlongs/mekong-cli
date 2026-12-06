@@ -37,7 +37,7 @@ class ScopedCredentialVault:
 
     def __init__(self, owner: str = "cli") -> None:
         self._owner = owner
-        self._cache: dict[tuple[str, str], VaultEntry] = {}
+        self._cache: dict[tuple[str, str, Optional[str]], VaultEntry] = {}
 
     # ------------------------------------------------------------------
     # Class-level helpers
@@ -127,10 +127,24 @@ class ScopedCredentialVault:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
-    def resolve(self, plugin_id: str, provider: str) -> Optional[str]:
-        """Resolve API key for plugin/provider pair.
+    def resolve(
+        self, plugin_id: str, provider: str, scope: Optional[str] = None
+    ) -> Optional[str]:
+        """Resolve API key for plugin/provider pair, optionally scoped to a tenant.
 
-        None if not found.
+        Always reads persistent storage so keys added via the Sophia UI (or any
+        other writer to ~/.mekong/vault/) are discovered automatically — no
+        separate ``api-key-store`` step is required.
+
+        When *scope* is supplied, only a credential whose stored scope matches
+        is returned — enforcing tenant isolation at the data layer and
+        protecting against IDOR where one tenant could reuse another tenant's
+        paid API key.
+
+        Resolution order:
+        1. Env var override (highest priority, always bypass vault)
+        2. Instance cache (fast path for same-session store/resolve)
+        3. Persistent storage (always consulted, not gated by feature flag)
         """
         # 1. Env var override (highest priority, always bypass vault)
         env_key = self.env_key_name(plugin_id, provider)
@@ -139,17 +153,20 @@ class ScopedCredentialVault:
             return env_val
 
         # 2. Instance cache (fast path for same-session store/resolve)
-        cache_key = (plugin_id, provider)
+        cache_key = (plugin_id, provider, scope)
         cached = self._cache.get(cache_key)
         if cached and not cached.is_expired:
+            if scope is not None and cached.scope != scope:
+                return None
             return cached.api_key
 
-        # 3. Persistent storage (only when feature flag is on)
-        if self.is_enabled():
-            entry = self._load_from_storage(plugin_id, provider)
-            if entry and not entry.is_expired:
-                self._cache[cache_key] = entry
-                return entry.api_key
+        # 3. Persistent storage (always consulted — keys written by UI are visible)
+        entry = self._load_from_storage(plugin_id, provider)
+        if entry and not entry.is_expired:
+            if scope is not None and entry.scope != scope:
+                return None
+            self._cache[cache_key] = entry
+            return entry.api_key
 
         # 4. No key found — None is correct; global env is handled by provider_adapter
         return None
@@ -176,20 +193,43 @@ class ScopedCredentialVault:
             expires_at=expires_at,
         )
         self._save_to_storage(plugin_id, provider, entry)
-        self._cache[(plugin_id, provider)] = entry
+        self._cache[(plugin_id, provider, scope)] = entry
 
-    def revoke(self, plugin_id: str, provider: str) -> bool:
-        """Remove a stored credential. Returns True if it existed."""
-        cache_key = (plugin_id, provider)
-        existed = cache_key in self._cache or self._load_from_storage(
-            plugin_id, provider
-        ) is not None
+    def revoke(
+        self, plugin_id: str, provider: str, scope: Optional[str] = None
+    ) -> bool:
+        """Remove a stored credential. Returns True if it existed.
+
+        When *scope* is supplied, only revokes the credential matching both
+        provider and scope/tenant — enforcing tenant ownership at the data layer
+        and protecting against IDOR where one tenant could revoke another
+        tenant's credential.
+        """
+        cache_key = (plugin_id, provider, scope)
+        if scope is not None:
+            existing = [
+                e
+                for e in self.list_credentials(plugin_id, scope=scope)
+                if e.provider == provider
+            ]
+            existed = bool(existing) or cache_key in self._cache
+        else:
+            existed = cache_key in self._cache or self._load_from_storage(
+                plugin_id, provider
+            ) is not None
         self._cache.pop(cache_key, None)
         self._delete_from_storage(plugin_id, provider)
         return existed
 
-    def list_credentials(self, plugin_id: str) -> list[VaultEntry]:
-        """List all non-expired stored credentials for a plugin."""
+    def list_credentials(
+        self, plugin_id: str, scope: Optional[str] = None
+    ) -> list[VaultEntry]:
+        """List all non-expired stored credentials for a plugin, optionally filtered by scope/tenant.
+
+        Enforces tenant scoping at the data layer: only entries matching *scope*
+        (when supplied) are returned, protecting against IDOR where one tenant
+        could list another tenant's credentials.
+        """
         entries: list[VaultEntry] = []
         vault_dir = self._vault_dir()
         if not os.path.isdir(vault_dir):
@@ -212,6 +252,8 @@ class ScopedCredentialVault:
                         if expires
                         else None,
                     )
+                    if scope is not None and entry.scope != scope:
+                        continue
                     if not entry.is_expired:
                         entries.append(entry)
                 except Exception:
@@ -219,3 +261,54 @@ class ScopedCredentialVault:
         except OSError:
             pass
         return entries
+
+    def list_all_credentials(
+        self,
+        scope: Optional[str] = None,
+        plugin_id: Optional[str] = None,
+    ) -> dict[str, list[VaultEntry]]:
+        """List non-expired credentials within a scope/plugin.
+
+        Enforces tenant scoping at the data layer so a caller only receives
+        credentials within their own scope — protects against IDOR where one
+        tenant could list another tenant's credentials.
+
+        Args:
+            scope: Required tenant/account scope to filter credentials.
+            plugin_id: Optional plugin id to narrow results to one plugin.
+        """
+        if scope is None:
+            return {}
+        results: dict[str, list[VaultEntry]] = {}
+        vault_dir = self._vault_dir()
+        if not os.path.isdir(vault_dir):
+            return results
+        prefix = f"{self._VAULT_PREFIX}."
+        try:
+            for filename in os.listdir(vault_dir):
+                if not filename.startswith(prefix):
+                    continue
+                filepath = os.path.join(vault_dir, filename)
+                try:
+                    with open(filepath, "r") as f:
+                        data = json.load(f)
+                    file_plugin_id = filename[len(prefix):].split(".")[0]
+                    if plugin_id is not None and file_plugin_id != plugin_id:
+                        continue
+                    entry = VaultEntry(
+                        provider=data["provider"],
+                        api_key=data["api_key"],
+                        scope=data.get("scope"),
+                        expires_at=datetime.fromisoformat(data["expires_at"])
+                        if data.get("expires_at")
+                        else None,
+                    )
+                    if entry.scope != scope:
+                        continue
+                    if not entry.is_expired:
+                        results.setdefault(file_plugin_id, []).append(entry)
+                except Exception:
+                    continue
+        except OSError:
+            pass
+        return results

@@ -92,7 +92,7 @@ def test_promise_service_rejects_forged_and_sql_tampered_approval_tokens(
 def test_cli_opc_quarantine_pilot_a_bench_and_decide_pack_preservation(tmp_path: Path) -> None:
     """CLI exposes quarantine, pilot-a, bench (15/15), and preserves vn-sme-ops pack state on decide."""
     app = build_app()
-    assert len(app.registered_groups) == 189
+    assert len(app.registered_groups) == 190
 
     q_safe = runner.invoke(app, ["opc", "quarantine", "--text", "Nhờ báo giá gói tư vấn AI 10 giờ.", "--json"])
     assert q_safe.exit_code == 0 and json.loads(q_safe.stdout)["is_safe"] is True

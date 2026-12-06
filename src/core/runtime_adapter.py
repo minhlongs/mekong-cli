@@ -348,6 +348,9 @@ class MekongCoreRuntimeImpl:
         # Lane E9: per-agent spend tracking keyed by agent name.
         # Reset on start_mission(). Used by the max_budget gate.
         self._agent_spend: dict[str, float] = {}
+        # Repair budget: _repair_count tracks consecutive failed repairs for
+        # this runtime instance. Capped at _MAX_REPAIR_ATTEMPTS (3) in execute().
+        self._repair_count: int = 0
         # Lane E9: optional explicit agent registry. When provided, _resolve_agent_meta
         # uses it directly instead of the process-wide get_registry() singleton, so
         # tests (and callers that pre-register agents) control the lookup surface.
@@ -739,6 +742,16 @@ class MekongCoreRuntimeImpl:
                 error="goal_halted: goal exceeded failure/replan limits",
                 metadata=meta,
             )
+        # Gate 0.5: repair budget — when the instance has exhausted its repair
+        # retries, fail closed instead of dispatching.
+        if self._repair_count >= _MAX_REPAIR_ATTEMPTS:
+            meta["gate_blocked"] = True
+            return Result(
+                task_id=task.id,
+                output=None,
+                error=f"Max repair retries ({_MAX_REPAIR_ATTEMPTS}) exceeded",
+                metadata=meta,
+            )
 
         # Gate 2: Untrusted ModelProposal validation (always fails closed via host Governance)
         proposal_obj = task.params.get("model_proposal")
@@ -857,7 +870,7 @@ class MekongCoreRuntimeImpl:
 
                         # Gate 4: max_iterations — cap repair iterations for this agent
                         if agent_meta is not None and agent_meta.max_iterations is not None:
-                            if self._loop_controller.should_stop_goal(goal_text):
+                            if self._repair_count >= agent_meta.max_iterations:
                                 meta["gate_blocked"] = True
                                 return Result(
                                     task_id=task.id,

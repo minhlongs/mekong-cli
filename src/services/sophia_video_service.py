@@ -27,10 +27,39 @@ from pathlib import Path
 import re
 from typing import Any
 import uuid
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+import requests
+
+from src.core.scoped_credential_vault import ScopedCredentialVault
 
 logger = logging.getLogger(__name__)
+
+# Sophia plugin id for scoped credential vault
+SOPHIA_PLUGIN_ID = "sophia"
+ELEVENLABS_PROVIDER = "elevenlabs"
+DID_PROVIDER = "did"
+
+# Allowlist of trusted CDN hostnames for artifact download (SSRF protection)
+TRUSTED_CDN_HOSTS = {
+    "cdn.sophia.mekongmind.com",
+    "api.d-id.com",
+    "producer.d-id.com",
+    "cdn.d-id.com",
+}
+
+
+def _is_trusted_url(url: str) -> bool:
+    """Return True only when *url* uses https and its host is on the allowlist."""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme != "https":
+        return False
+    host = parsed.hostname or ""
+    return host in TRUSTED_CDN_HOSTS or host.endswith(".d-id.com")
 
 # Security allowlists for identifiers and input sanitization
 SAFE_IDENTIFIER_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -460,26 +489,89 @@ class SophiaVideoService:
             logger.warning("Failed to load design DNA '%s': %s", dna_name, exc)
             return None
 
-    def _deduct_mcu(self, tenant_id: str, mcu_cost: int, mission_id: str) -> bool:
-        """Deduct MCU credits for tenant. Returns True if successful or billing disabled."""
+    def _validate_api_keys(
+        self, elevenlabs_key: str, did_key: str
+    ) -> tuple[bool, str | None]:
+        """Validate ElevenLabs and D-ID API keys before rendering.
+
+        Calls lightweight endpoints that do not consume credits:
+        - ElevenLabs: GET /v1/user (account info, no character cost)
+        - D-ID: GET /talks (list existing talks, no credit cost)
+
+        Returns (is_valid, error_message).
+        """
+        # Validate ElevenLabs key
+        try:
+            resp = requests.get(
+                "https://api.elevenlabs.io/v1/user",
+                headers={"xi-api-key": elevenlabs_key},
+                timeout=15,
+            )
+            if resp.status_code == 401:
+                return False, "ElevenLabs API key is invalid or revoked"
+            if resp.status_code == 403:
+                return False, "ElevenLabs API key lacks required permissions"
+            if resp.status_code >= 500:
+                return False, "ElevenLabs API is temporarily unavailable"
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            return False, f"ElevenLabs API validation failed: {exc}"
+        except requests.exceptions.RequestException as exc:
+            return False, f"ElevenLabs API is unreachable: {exc}"
+
+        # Validate D-ID key
+        try:
+            resp = requests.get(
+                "https://api.d-id.com/talks",
+                headers={"Authorization": f"Basic {did_key}"},
+                timeout=15,
+            )
+            if resp.status_code == 401:
+                return False, "D-ID API key is invalid or revoked"
+            if resp.status_code == 403:
+                return False, "D-ID API key lacks required permissions"
+            if resp.status_code >= 500:
+                return False, "D-ID API is temporarily unavailable"
+            resp.raise_for_status()
+        except requests.exceptions.HTTPError as exc:
+            return False, f"D-ID API validation failed: {exc}"
+        except requests.exceptions.RequestException as exc:
+            return False, f"D-ID API is unreachable: {exc}"
+
+        return True, None
+
+    def _deduct_mcu(
+        self, tenant_id: str, mcu_cost: int, mission_id: str, dry_run: bool = False
+    ) -> None:
+        """Deduct MCU credits for tenant. Raises ValueError if insufficient balance.
+
+        Fail-closed: in live render mode, insufficient MCU blocks the job before
+        any provider API is called — user is never charged for a render that
+        cannot complete.
+        """
         if not self.enable_billing:
-            return True
+            return
 
         try:
             from src.core.mcu_billing import MCUBilling
 
             billing = MCUBilling()
-            # If tenant doesn't exist, we add credits in dry-run/test mode
             balance = billing.get_balance(tenant_id)
-            if balance.balance < mcu_cost:
-                # In non-production/dry-run, credit tenant if missing
-                billing.add_credits(tenant_id, 1000, "Initial Sophia Video seed allocation")
+            if balance < mcu_cost:
+                if dry_run:
+                    # In non-production/dry-run, credit tenant if missing
+                    billing.add_credits(tenant_id, 1000, "Initial Sophia Video seed allocation")
+                else:
+                    raise ValueError(
+                        f"Insufficient MCU balance: {balance} < {mcu_cost} required"
+                    )
 
-            result = billing.deduct(tenant_id, complexity="standard", mission_id=mission_id)
-            return result.success
+            billing.deduct(tenant_id, complexity="standard", mission_id=mission_id)
+        except ValueError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            logger.warning("MCU deduction failed (%s), proceeding in fallback mode.", exc)
-            return True
+            logger.warning("MCU deduction failed (%s)", exc)
+            raise
 
     def render_video(self, request: VideoRenderRequest) -> VideoRenderResult:
         """Execute or schedule video rendering pipeline."""
@@ -502,29 +594,171 @@ class SophiaVideoService:
         if request.design_dna_name:
             dna_styling = self._load_design_dna(request.design_dna_name)
 
-        # MCU Billing deduction
-        self._deduct_mcu(request.tenant_id, mcu_cost, mission_id=job_id)
+        # Resolve API keys from scoped credential vault (UI-added keys take effect)
+        vault = ScopedCredentialVault(owner="cli")
+        elevenlabs_key = vault.resolve(
+            SOPHIA_PLUGIN_ID, ELEVENLABS_PROVIDER, scope=request.tenant_id
+        ) or os.getenv("ELEVENLABS_API_KEY")
+        did_key = vault.resolve(
+            SOPHIA_PLUGIN_ID, DID_PROVIDER, scope=request.tenant_id
+        ) or os.getenv("DID_API_KEY")
+        credentials_present = bool(elevenlabs_key and did_key)
+
+        # Decide execution mode: live API render when credentials present & not forced dry-run
+        live_render = credentials_present and not request.dry_run
+
+        # Validate API keys before any billing or render (fail fast, no MCU spent)
+        if live_render and credentials_present:
+            keys_valid, keys_error = self._validate_api_keys(elevenlabs_key, did_key)
+            if not keys_valid:
+                render_error = keys_error or "API key validation failed"
+                video_url = None
+                local_artifact_path = None
+                status = JobStatus.FAILED
+                completed_at = datetime.now(timezone.utc).isoformat()
+
+                result = VideoRenderResult(
+                    job_id=job_id,
+                    title=request.title,
+                    status=status,
+                    progress=0,
+                    video_url=None,
+                    local_artifact_path=None,
+                    duration_seconds=est_duration,
+                    credits_used=0,
+                    aspect_ratio=request.aspect_ratio.value,
+                    template=request.template,
+                    avatar_id=request.avatar_id,
+                    voice_id=request.voice_id,
+                    design_dna_applied=request.design_dna_name if dna_styling else None,
+                    created_at=now_utc,
+                    completed_at=completed_at,
+                    error=render_error,
+                    metadata={
+                        "tenant_id": request.tenant_id,
+                        "word_count": word_count,
+                        "dry_run": False,
+                        "subtitles": request.subtitles_enabled,
+                        "dna_styling": dna_styling or {},
+                        "mode": "live",
+                        "providers": ["elevenlabs", "did"],
+                        "validation_failed": True,
+                    },
+                )
+                self._save_job(result)
+                return result
+
+        # MCU Billing deduction (fail-closed: insufficient balance blocks live render)
+        try:
+            self._deduct_mcu(
+                request.tenant_id, mcu_cost, mission_id=job_id, dry_run=request.dry_run
+            )
+        except ValueError as exc:
+            render_error = str(exc)
+            video_url = None
+            local_artifact_path = None
+            status = JobStatus.FAILED
+            completed_at = datetime.now(timezone.utc).isoformat()
+
+            result = VideoRenderResult(
+                job_id=job_id,
+                title=request.title,
+                status=status,
+                progress=0,
+                video_url=None,
+                local_artifact_path=None,
+                duration_seconds=est_duration,
+                credits_used=0,
+                aspect_ratio=request.aspect_ratio.value,
+                template=request.template,
+                avatar_id=request.avatar_id,
+                voice_id=request.voice_id,
+                design_dna_applied=request.design_dna_name if dna_styling else None,
+                created_at=now_utc,
+                completed_at=completed_at,
+                error=render_error,
+                metadata={
+                    "tenant_id": request.tenant_id,
+                    "word_count": word_count,
+                    "dry_run": request.dry_run,
+                    "subtitles": request.subtitles_enabled,
+                    "dna_styling": dna_styling or {},
+                    "mode": "dry-run" if request.dry_run else "offline",
+                    "providers": [],
+                    "insufficient_mcu": True,
+                },
+            )
+            self._save_job(result)
+            return result
 
         # Generate artifact paths
         artifact_filename = f"{job_id}.mp4"
         artifact_path = self.artifacts_dir / artifact_filename
 
-        # In dry-run or offline execution, create placeholder video artifact
-        video_url = f"https://cdn.sophia.mekongmind.com/renders/{artifact_filename}"
-        if request.dry_run or not (os.getenv("ELEVENLABS_API_KEY") and os.getenv("DID_API_KEY")):
-            # Simulate deterministic artifact creation
+        render_error: str | None = None
+
+        if live_render:
+            # --- Live API path: ElevenLabs TTS + D-ID video generation ---
+            audio_url = self._synthesize_voice(elevenlabs_key, request.script, request.voice_id)
+            video_url = self._generate_video(did_key, audio_url, request.avatar_id, request.aspect_ratio.value)
+
+            # Track failures: empty URLs mean provider API failed
+            if not audio_url:
+                render_error = "ElevenLabs voice synthesis failed — check API key and quota"
+            elif not video_url:
+                render_error = "D-ID video generation failed — check API key and quota"
+
+            # Download artifact to local storage for persistence (SSRF-protected)
+            local_artifact_path = None
+            if video_url and _is_trusted_url(video_url):
+                try:
+                    resp = requests.get(video_url, timeout=30)
+                    resp.raise_for_status()
+                    artifact_path.write_bytes(resp.content)
+                    local_artifact_path = str(artifact_path)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to download rendered artifact (%s), keeping CDN URL only", exc)
+                    local_artifact_path = None
+            elif video_url:
+                logger.warning("Untrusted video URL rejected for download: %s", video_url)
+                video_url = ""
+                render_error = render_error or "Rendered video URL is not trusted — download aborted"
+
+            metadata = {
+                "tenant_id": request.tenant_id,
+                "word_count": word_count,
+                "dry_run": False,
+                "subtitles": request.subtitles_enabled,
+                "dna_styling": dna_styling or {},
+                "mode": "live",
+                "providers": ["elevenlabs", "did"],
+            }
+        else:
+            # --- Dry-run / offline path: deterministic placeholder artifact ---
+            video_url = f"https://cdn.sophia.mekongmind.com/renders/{artifact_filename}"
             mock_content = f"Sophia Video MP4 Container :: {job_id} :: Duration: {est_duration}s\n"
             artifact_path.write_text(mock_content, encoding="utf-8")
+            local_artifact_path = str(artifact_path)
+            metadata = {
+                "tenant_id": request.tenant_id,
+                "word_count": word_count,
+                "dry_run": request.dry_run,
+                "subtitles": request.subtitles_enabled,
+                "dna_styling": dna_styling or {},
+                "mode": "dry-run" if request.dry_run else "offline",
+                "providers": [],
+            }
 
         completed_at = datetime.now(timezone.utc).isoformat()
+        status = JobStatus.FAILED if render_error or (live_render and not video_url) else JobStatus.COMPLETED
 
         result = VideoRenderResult(
             job_id=job_id,
             title=request.title,
-            status=JobStatus.COMPLETED,
-            progress=100,
-            video_url=video_url,
-            local_artifact_path=str(artifact_path),
+            status=status,
+            progress=100 if status == JobStatus.COMPLETED else 0,
+            video_url=video_url or None,
+            local_artifact_path=local_artifact_path if status == JobStatus.COMPLETED else None,
             duration_seconds=est_duration,
             credits_used=mcu_cost,
             aspect_ratio=request.aspect_ratio.value,
@@ -534,18 +768,57 @@ class SophiaVideoService:
             design_dna_applied=request.design_dna_name if dna_styling else None,
             created_at=now_utc,
             completed_at=completed_at,
-            metadata={
-                "tenant_id": request.tenant_id,
-                "word_count": word_count,
-                "dry_run": request.dry_run,
-                "subtitles": request.subtitles_enabled,
-                "dna_styling": dna_styling or {},
-            },
+            error=render_error,
+            metadata=metadata,
         )
 
         # Save job record
         self._save_job(result)
         return result
+
+    def _synthesize_voice(self, api_key: str, script: str, voice_id: str) -> str:
+        """Call ElevenLabs TTS API and return the audio URL."""
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+        headers = {
+            "xi-api-key": api_key,
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "text": script,
+            "model_id": "eleven_multilingual_v2",
+            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
+        }
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("audio_url", "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ElevenLabs synthesis failed (%s)", exc)
+            return ""
+
+    def _generate_video(
+        self, api_key: str, audio_url: str, avatar_id: str, aspect_ratio: str
+    ) -> str:
+        """Call D-ID video generation API and return the video URL."""
+        url = "https://api.d-id.com/talks"
+        headers = {
+            "Authorization": f"Basic {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "script": {"type": "audio", "audio_url": audio_url},
+            "source_url": f"https://cdn.sophia.mekongmind.com/avatars/{avatar_id}.jpg",
+            "config": {"stitch": True, "aspect_ratio": aspect_ratio},
+        }
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=60)
+            resp.raise_for_status()
+            data = resp.json()
+            return data.get("result_url", "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("D-ID video generation failed (%s)", exc)
+            return ""
 
     def _save_job(self, result: VideoRenderResult) -> None:
         """Persist job record to storage."""
@@ -555,8 +828,13 @@ class SophiaVideoService:
         temp_file.write_text(payload, encoding="utf-8")
         temp_file.replace(job_file)
 
-    def get_job_status(self, job_id: str) -> VideoRenderResult:
-        """Look up job status by ID."""
+    def get_job_status(self, job_id: str, tenant_id: str = "default") -> VideoRenderResult:
+        """Look up job status by ID.
+
+        Enforces tenant scoping: only the tenant that owns the job may view it
+        (protects against IDOR — one tenant reading another tenant's job).
+        """
+        validate_identifier(tenant_id, "tenant ID")
         cleaned_id = validate_job_id(job_id)
         job_file = self.jobs_dir / f"{cleaned_id}.json"
         if not job_file.exists():
@@ -565,7 +843,45 @@ class SophiaVideoService:
 
         raw = job_file.read_text(encoding="utf-8")
         data = json.loads(raw)
-        return VideoRenderResult.model_validate(data)
+        result = VideoRenderResult.model_validate(data)
+
+        if result.metadata.get("tenant_id") != tenant_id:
+            msg = f"Job '{cleaned_id}' does not belong to tenant '{tenant_id}'"
+            raise PermissionError(msg)
+
+        return result
+
+    def cancel_job(self, job_id: str, tenant_id: str = "default") -> VideoRenderResult:
+        """Mark a job as cancelled if it is still in SUBMITTED or PROCESSING state.
+
+        Enforces tenant scoping: only the tenant that owns the job may cancel it
+        (protects against IDOR — one tenant cancelling another tenant's job).
+        """
+        validate_identifier(tenant_id, "tenant ID")
+        cleaned_id = validate_job_id(job_id)
+        job_file = self.jobs_dir / f"{cleaned_id}.json"
+        if not job_file.exists():
+            msg = f"Sophia video job not found: {cleaned_id}"
+            raise FileNotFoundError(msg)
+
+        raw = job_file.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        result = VideoRenderResult.model_validate(data)
+
+        if result.metadata.get("tenant_id") != tenant_id:
+            msg = f"Job '{cleaned_id}' does not belong to tenant '{tenant_id}'"
+            raise PermissionError(msg)
+
+        if result.status not in (JobStatus.SUBMITTED, JobStatus.PROCESSING):
+            msg = f"Cannot cancel job '{cleaned_id}' in status '{result.status.value}'"
+            raise ValueError(msg)
+
+        result.status = JobStatus.FAILED
+        result.error = "Cancelled by user"
+        result.completed_at = datetime.now(timezone.utc).isoformat()
+
+        self._save_job(result)
+        return result
 
     def list_jobs(self, tenant_id: str = "default", limit: int = 20) -> list[VideoRenderResult]:
         """List recently generated video jobs for a tenant."""
