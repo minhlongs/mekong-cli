@@ -99,3 +99,52 @@ def test_cancel_job_rejects_nonexistent_job() -> None:
     cancel_result = CliRunner().invoke(app, ["cancel-job", "sophia-nonexistent-12345678"])
     assert cancel_result.exit_code == 1
     assert "not found" in cancel_result.output.lower()
+
+
+def test_cancel_job_rejects_cross_tenant() -> None:
+    """A tenant must not cancel another tenant's job (IDOR protection)."""
+    render_result = _run(
+        [
+            "--account",
+            "tenant-a",
+            "--script",
+            "Cross-tenant protection test script one.",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert render_result.exit_code == 0
+
+    # Parse job_id from JSON output
+    payload = json.loads(render_result.output)
+    job_id = payload["job_id"]
+
+    # Try to cancel as a different tenant
+    cancel_result = CliRunner().invoke(app, ["cancel-job", job_id, "--account", "tenant-b"])
+    assert cancel_result.exit_code == 1
+    assert "does not belong" in cancel_result.output
+    assert "tenant-b" in cancel_result.output
+
+
+def test_status_rejects_cross_tenant() -> None:
+    """A tenant must not view another tenant's job status (IDOR protection)."""
+    render_result = _run(
+        [
+            "--account",
+            "tenant-a",
+            "--script",
+            "Cross-tenant protection test script two.",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert render_result.exit_code == 0
+
+    payload = json.loads(render_result.output)
+    job_id = payload["job_id"]
+
+    # Try to view status as a different tenant
+    status_result = CliRunner().invoke(app, ["status", job_id, "--account", "tenant-b"])
+    assert status_result.exit_code == 1
+    assert "does not belong" in status_result.output
+    assert "tenant-b" in status_result.output
