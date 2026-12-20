@@ -59,7 +59,12 @@ describe("@mekong/cloud-worker (Signed Auth, Billing Webhooks, SoD & D1 Query Bu
       const oauth = await app.request("/.well-known/oauth-protected-resource/mcp", {}, env);
       expect(oauth.status).toBe(200);
       const body = (await oauth.json()) as { scopes_supported: string[] };
-      expect(body.scopes_supported).toContain("mcp:invoke");
+      expect(body.scopes_supported).toEqual([
+        "mcp:invoke",
+        "vault:manage",
+        "approval:decide",
+        "admin",
+      ]);
 
       // Forged raw headers without signed Bearer token MUST be rejected with 401
       const forged = await app.request(
@@ -267,6 +272,312 @@ describe("@mekong/cloud-worker (Signed Auth, Billing Webhooks, SoD & D1 Query Bu
       );
       expect(mcpRes.status).toBe(200);
       expect(d1.getQueryCount()).toBeLessThanOrEqual(6);
+    } finally {
+      d1.close();
+    }
+  });
+
+  it("runs full HTTP lifecycle: import -> credential -> SoD 403 -> un-quarantine(ask) -> held /mcp -> approve -> executed /mcp (<=6 D1 queries)", async () => {
+    let seenApiKeyHeader: string | null = null;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const headers = new Headers(init?.headers);
+      seenApiKeyHeader = headers.get("x-api-key");
+      return new Response(JSON.stringify({ code: "00", data: [{ shortName: "VCB" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const { app, d1, env } = await setupWorker({ FETCH_POLICY: { fetchImpl: mockFetch } });
+    try {
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const managerToken = await signCloudBearerToken(TEST_AUTH_SECRET, {
+        tenantId: "tenant_1",
+        clientId: "client_manager",
+        scopes: ["vault:manage"],
+        exp,
+      });
+      const invokerToken = await signCloudBearerToken(TEST_AUTH_SECRET, {
+        tenantId: "tenant_1",
+        clientId: "client_agent",
+        scopes: ["mcp:invoke"],
+        exp,
+      });
+      const approverToken = await signCloudBearerToken(TEST_AUTH_SECRET, {
+        tenantId: "tenant_1",
+        clientId: "client_human",
+        scopes: ["approval:decide"],
+        exp,
+      });
+
+      await d1
+        .prepare("INSERT INTO credits (tenant_id, amount, reason) VALUES (?, ?, ?)")
+        .bind("tenant_1", 10, "seed")
+        .run();
+
+      // 1. Import OpenAPI spec
+      const preview = await previewOpenApiImport(VIETQR_PACK, "vietqr");
+      const applyRes = await app.request(
+        "/api/v1/vault/import/apply",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(managerToken) },
+          body: JSON.stringify({ spec: VIETQR_PACK, name: "vietqr", digest: preview.digest }),
+        },
+        env,
+      );
+      expect(applyRes.status).toBe(201);
+      const applied = (await applyRes.json()) as { connection: { id: string; name: string } };
+
+      // 2. List connections & operations
+      const listRes = await app.request(
+        "/api/v1/vault/connections",
+        { headers: bearerHeader(managerToken) },
+        env,
+      );
+      expect(listRes.status).toBe(200);
+      const listed = (await listRes.json()) as {
+        connections: Array<{ id: string }>;
+        operations: Array<{ name: string; quarantined: boolean }>;
+      };
+      expect(listed.connections).toHaveLength(1);
+      expect(listed.operations.some((o) => o.name === "vietqr.list_banks" && o.quarantined)).toBe(
+        true,
+      );
+
+      // 3. Set credential
+      const credRes = await app.request(
+        `/api/v1/vault/connections/${applied.connection.id}/credential`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(managerToken) },
+          body: JSON.stringify({
+            scheme: "api_key",
+            headerName: "x-api-key",
+            value: "vietqr_secret_token_value",
+          }),
+        },
+        env,
+      );
+      expect(credRes.status).toBe(200);
+
+      // 4. Invoker attempting PATCH /vault/operations/:name gets 403 separation_of_duties
+      const sodPatch = await app.request(
+        "/api/v1/vault/operations/vietqr.list_banks",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", ...bearerHeader(invokerToken) },
+          body: JSON.stringify({ quarantined: false, mode: "ask" }),
+        },
+        env,
+      );
+      expect(sodPatch.status).toBe(403);
+      expect(await sodPatch.json()).toMatchObject({ error: "separation_of_duties" });
+
+      // 5. Manager un-quarantines and sets mode: "ask"
+      const patchRes = await app.request(
+        "/api/v1/vault/operations/vietqr.list_banks",
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json", ...bearerHeader(managerToken) },
+          body: JSON.stringify({ quarantined: false, mode: "ask" }),
+        },
+        env,
+      );
+      expect(patchRes.status).toBe(200);
+      expect(await patchRes.json()).toMatchObject({
+        name: "vietqr.list_banks",
+        quarantined: false,
+        mode: "ask",
+      });
+
+      // 6. Invoker calls POST /mcp -> WAITING_APPROVAL and credit refunded (balance stays 10)
+      const heldRes = await app.request(
+        "/mcp",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(invokerToken) },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "mcp_call_tool",
+              arguments: { name: "vietqr.list_banks", arguments: {} },
+            },
+          }),
+        },
+        env,
+      );
+      expect(heldRes.status).toBe(200);
+      const heldJson = (await heldRes.json()) as {
+        result: { structuredContent: { status: string; approvalId: string } };
+      };
+      expect(heldJson.result.structuredContent.status).toBe("WAITING_APPROVAL");
+      const approvalId = heldJson.result.structuredContent.approvalId;
+      expect(approvalId).toBeTruthy();
+
+      const balAfterHold = await d1
+        .prepare("SELECT COALESCE(SUM(amount), 0) AS bal FROM credits WHERE tenant_id = ?")
+        .bind("tenant_1")
+        .first<{ bal: number }>();
+      expect(balAfterHold?.bal).toBe(10);
+
+      // 7. Distinct human approver lists & approves
+      const approvalsListRes = await app.request(
+        "/api/v1/approvals",
+        { headers: bearerHeader(approverToken) },
+        env,
+      );
+      expect(approvalsListRes.status).toBe(200);
+      const decideRes = await app.request(
+        `/api/v1/approvals/${approvalId}/decide`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(approverToken) },
+          body: JSON.stringify({ decision: "approved", reason: "Looks good" }),
+        },
+        env,
+      );
+      expect(decideRes.status).toBe(200);
+      expect(await decideRes.json()).toMatchObject({ id: approvalId, status: "approved" });
+
+      // 8. Invoker retries POST /mcp with approvalId -> EXECUTED & <= 6 D1 queries
+      d1.resetQueryCount();
+      const execRes = await app.request(
+        "/mcp",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(invokerToken) },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: {
+              name: "mcp_call_tool",
+              arguments: { name: "vietqr.list_banks", arguments: {}, approvalId },
+            },
+          }),
+        },
+        env,
+      );
+      expect(execRes.status).toBe(200);
+      const execJson = (await execRes.json()) as {
+        result: { structuredContent: { status: string } };
+      };
+      expect(execJson.result.structuredContent.status).toBe("EXECUTED");
+      expect(seenApiKeyHeader).toBe("vietqr_secret_token_value");
+      expect(d1.getQueryCount()).toBeLessThanOrEqual(6);
+
+      const balAfterExec = await d1
+        .prepare("SELECT COALESCE(SUM(amount), 0) AS bal FROM credits WHERE tenant_id = ?")
+        .bind("tenant_1")
+        .first<{ bal: number }>();
+      expect(balAfterExec?.bal).toBe(9);
+    } finally {
+      d1.close();
+    }
+  });
+
+  it("supports owner-scoped Sophia ticket lifecycle over HTTP (submit, get, status, verify, reconcile, cancel)", async () => {
+    const { app, d1, env } = await setupWorker();
+    try {
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const tenant1Token = await signCloudBearerToken(TEST_AUTH_SECRET, {
+        tenantId: "tenant_1",
+        clientId: "ops-1",
+        scopes: ["vault:manage"],
+        exp,
+      });
+      const tenant2Token = await signCloudBearerToken(TEST_AUTH_SECRET, {
+        tenantId: "tenant_2",
+        clientId: "ops-2",
+        scopes: ["vault:manage"],
+        exp,
+      });
+
+      const submitRes = await app.request(
+        "/api/v1/sophia/tickets",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(tenant1Token) },
+          body: JSON.stringify({
+            sourceId: "sophia-http",
+            eventId: "evt-http-1",
+            goal: "Reconcile invoices",
+          }),
+        },
+        env,
+      );
+      expect(submitRes.status).toBe(201);
+      const ticket = (await submitRes.json()) as { ticketId: string; owner: string };
+      expect(ticket.owner).toBe("tenant_1");
+
+      // Owner can read ticket, status, verification evidence, reconcile, and cancel
+      const getRes = await app.request(
+        `/api/v1/sophia/tickets/${ticket.ticketId}`,
+        { headers: bearerHeader(tenant1Token) },
+        env,
+      );
+      expect(getRes.status).toBe(200);
+      expect(await getRes.json()).toMatchObject({ ticketId: ticket.ticketId, owner: "tenant_1" });
+
+      const statusRes = await app.request(
+        `/api/v1/sophia/tickets/${ticket.ticketId}/status`,
+        { headers: bearerHeader(tenant1Token) },
+        env,
+      );
+      expect(statusRes.status).toBe(200);
+      expect(await statusRes.json()).toMatchObject({
+        ticketId: ticket.ticketId,
+        truthStatus: "PLANNED",
+      });
+
+      const verifyRes = await app.request(
+        `/api/v1/sophia/tickets/${ticket.ticketId}/verify`,
+        { headers: bearerHeader(tenant1Token) },
+        env,
+      );
+      expect(verifyRes.status).toBe(200);
+      expect(await verifyRes.json()).toMatchObject({ ticketId: ticket.ticketId, runs: [] });
+
+      const reconcileRes = await app.request(
+        `/api/v1/sophia/tickets/${ticket.ticketId}/reconcile`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(tenant1Token) },
+          body: JSON.stringify({}),
+        },
+        env,
+      );
+      expect(reconcileRes.status).toBe(200);
+      expect(await reconcileRes.json()).toMatchObject({
+        ticketId: ticket.ticketId,
+        action: "unchanged",
+      });
+
+      // Cross-tenant isolation: tenant_2 MUST receive 404
+      const crossTenantRes = await app.request(
+        `/api/v1/sophia/tickets/${ticket.ticketId}`,
+        { headers: bearerHeader(tenant2Token) },
+        env,
+      );
+      expect(crossTenantRes.status).toBe(404);
+
+      const cancelRes = await app.request(
+        `/api/v1/sophia/tickets/${ticket.ticketId}/cancel`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...bearerHeader(tenant1Token) },
+          body: JSON.stringify({ reason: "no longer needed" }),
+        },
+        env,
+      );
+      expect(cancelRes.status).toBe(200);
+      expect(await cancelRes.json()).toMatchObject({
+        ticketId: ticket.ticketId,
+        truthStatus: "CANCELLED",
+      });
     } finally {
       d1.close();
     }

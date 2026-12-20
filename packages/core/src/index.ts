@@ -4,7 +4,6 @@ export {
   type D1PreparedStatementLike,
 } from "./db/d1-sqlite-adapter.js";
 export { CORE_MIGRATIONS } from "./db/migrations.js";
-export { NodeSqliteAdapter } from "./db/node-sqlite-adapter.js";
 export {
   runMigrations,
   type SqlDatabase,

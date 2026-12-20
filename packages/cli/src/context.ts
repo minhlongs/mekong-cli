@@ -8,7 +8,6 @@ import {
   CompactMcpGateway,
   CredentialVault,
   Governance,
-  NodeSqliteAdapter,
   PevRuntime,
   type SafeFetchPolicy,
   SophiaExecutionContractV1,
@@ -16,6 +15,7 @@ import {
   parseKeyring,
   runMigrations,
 } from "@mekong/core";
+import { NodeSqliteAdapter } from "@mekong/core/node-sqlite";
 
 export const NODE_SAFE_FETCH_POLICY: SafeFetchPolicy = {
   dnsResolver: async (hostname) => {

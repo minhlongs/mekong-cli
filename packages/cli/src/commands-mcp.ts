@@ -2,16 +2,9 @@ import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { type JsonRpcRequest, callRemoteMcp, handleMcpJsonRpc } from "@mekong/core";
 import { NODE_SAFE_FETCH_POLICY, openLocalContext } from "./context.js";
+import { CliFlagError, getBooleanFlag, getStringFlag, parseFlags } from "./flags.js";
 
 const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MiB
-
-function readFlag(args: readonly string[], name: string): string | undefined {
-  const idx = args.indexOf(name);
-  if (idx >= 0 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
-    return args[idx + 1];
-  }
-  return undefined;
-}
 
 function isAllowedLocalOrigin(origin: string, port: number): boolean {
   return (
@@ -23,15 +16,24 @@ function isAllowedLocalOrigin(origin: string, port: number): boolean {
 
 export async function handleMcpCommand(args: readonly string[]): Promise<number> {
   const sub = args[0];
-  if (!sub || sub === "--help") {
+  if (!sub || sub === "--help" || sub === "-h") {
     console.log(
       "Usage: mekong mcp <serve --stdio|--http [--port 8787] [--profile <tag>] | connect <url>>",
     );
     return 0;
   }
 
+  const rest = args.slice(1);
+
   if (sub === "connect") {
-    const url = args[1];
+    let parsed: ReturnType<typeof parseFlags>;
+    try {
+      parsed = parseFlags(rest, {});
+    } catch (err) {
+      console.error(err instanceof CliFlagError ? err.message : String(err));
+      return 1;
+    }
+    const url = parsed.positionals[0];
     if (!url) {
       console.error("Usage: mekong mcp connect <https-url>");
       return 1;
@@ -46,8 +48,24 @@ export async function handleMcpCommand(args: readonly string[]): Promise<number>
   }
 
   if (sub === "serve") {
-    const profile = readFlag(args, "--profile");
-    const useHttp = args.includes("--http");
+    let parsed: ReturnType<typeof parseFlags>;
+    try {
+      parsed = parseFlags(rest, {
+        boolean: ["--stdio", "--http"],
+        string: ["--port", "--profile"],
+      });
+    } catch (err) {
+      console.error(err instanceof CliFlagError ? err.message : String(err));
+      return 1;
+    }
+
+    const profile = getStringFlag(parsed, "--profile");
+    const useStdio = getBooleanFlag(parsed, "--stdio");
+    const useHttp = getBooleanFlag(parsed, "--http");
+    if (useStdio && useHttp) {
+      console.error("Cannot combine --stdio and --http");
+      return 1;
+    }
     const ctx = await openLocalContext();
 
     if (!useHttp) {
@@ -77,7 +95,7 @@ export async function handleMcpCommand(args: readonly string[]): Promise<number>
       return 0;
     }
 
-    const rawPort = readFlag(args, "--port") ?? "8787";
+    const rawPort = getStringFlag(parsed, "--port") ?? "8787";
     const port = Number.parseInt(rawPort, 10);
     if (!/^\d+$/.test(rawPort) || port < 1 || port > 65535) {
       await ctx.close();

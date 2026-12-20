@@ -4,10 +4,10 @@ import {
   type D1DatabaseLike,
   type D1PreparedStatementLike,
   D1SqliteAdapter,
-  NodeSqliteAdapter,
   type SqlDatabase,
   runMigrations,
 } from "@mekong/core";
+import { NodeSqliteAdapter } from "@mekong/core/node-sqlite";
 
 export class MockD1Database implements D1DatabaseLike {
   readonly sqlite: DatabaseSync;

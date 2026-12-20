@@ -38,6 +38,7 @@ export interface PevStepResult {
   readonly ok: boolean;
   readonly exitCode: number;
   readonly output: string;
+  readonly terminalStatus?: "WAITING_APPROVAL" | "BLOCKED";
 }
 
 export interface PevRunInput {
@@ -119,8 +120,21 @@ export class PevRuntime {
       };
     }
 
-    const execFn =
-      input.execute ?? (async () => ({ ok: true, exitCode: 0, output: `Executed: ${input.goal}` }));
+    if (!input.execute) {
+      return {
+        missionId,
+        goal: input.goal,
+        stagesExecuted: stages,
+        truthStatus: "UNAVAILABLE",
+        simulated: false,
+        repairAttempts: 0,
+        output:
+          "No execute callback provided; VERIFIED_SUCCESS requires real execution and verification",
+        commitKind: "runtime_state_commit",
+      };
+    }
+
+    const execFn = input.execute;
     const verifyFn =
       input.verify ??
       (async (res: PevStepResult) => ({
@@ -131,11 +145,16 @@ export class PevRuntime {
     let repairAttempts = 0;
     let lastExec: PevStepResult = { ok: false, exitCode: 1, output: "" };
     let verified = false;
+    let terminalStatus: "WAITING_APPROVAL" | "BLOCKED" | undefined;
 
     for (let attempt = 0; attempt <= MAX_REPAIR_ATTEMPTS; attempt++) {
       stages.push("EXECUTE");
       lastExec = await execFn(attempt);
       stages.push("OBSERVE");
+      if (lastExec.terminalStatus) {
+        terminalStatus = lastExec.terminalStatus;
+        break;
+      }
       stages.push("VERIFY");
       const check = await verifyFn(lastExec);
       if (check.passed && lastExec.ok) {
@@ -152,11 +171,9 @@ export class PevRuntime {
     this.memory.set(missionId, lastExec.output);
     stages.push("COMMIT");
 
-    const truthStatus: ExecutionTruthStatus = verified
-      ? "VERIFIED_SUCCESS"
-      : lastExec.ok
-        ? "VERIFICATION_FAILED"
-        : "EXECUTION_FAILED";
+    const truthStatus: ExecutionTruthStatus =
+      terminalStatus ??
+      (verified ? "VERIFIED_SUCCESS" : lastExec.ok ? "VERIFICATION_FAILED" : "EXECUTION_FAILED");
 
     return {
       missionId,

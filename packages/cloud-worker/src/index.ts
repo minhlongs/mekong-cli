@@ -23,7 +23,7 @@ export function createCloudWorkerApp(): Hono<{ Bindings: CloudWorkerEnv }> {
     return c.json({
       resource: `${issuer}/mcp`,
       authorization_servers: [issuer],
-      scopes_supported: ["mcp:invoke"],
+      scopes_supported: ["mcp:invoke", "vault:manage", "approval:decide", "admin"],
       bearer_methods_supported: ["header"],
     });
   });

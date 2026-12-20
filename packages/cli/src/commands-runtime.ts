@@ -1,14 +1,35 @@
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { COMPACT_META_TOOLS } from "@mekong/core";
+import { COMPACT_META_TOOLS, type PevStepResult } from "@mekong/core";
 import { openLocalContext, resolveHomeDir } from "./context.js";
+import { CliFlagError, getBooleanFlag, getStringFlag, parseFlags } from "./flags.js";
 
-function readFlag(args: readonly string[], name: string): string | undefined {
-  const idx = args.indexOf(name);
-  if (idx >= 0 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
-    return args[idx + 1];
-  }
-  return undefined;
+const VALID_RISK_LEVELS = new Set(["LOW", "MEDIUM", "HIGH", "CRITICAL"]);
+const MAX_CMD_OUTPUT_BYTES = 1024 * 1024;
+
+function runShellCommand(command: string): Promise<PevStepResult> {
+  return new Promise((resolve) => {
+    const child = spawn(command, { shell: true, stdio: ["ignore", "pipe", "pipe"] });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const append = (d: Buffer) => {
+      if (totalBytes >= MAX_CMD_OUTPUT_BYTES) return;
+      const remaining = MAX_CMD_OUTPUT_BYTES - totalBytes;
+      chunks.push(d.byteLength <= remaining ? d : d.subarray(0, remaining));
+      totalBytes += Math.min(d.byteLength, remaining);
+    };
+    child.stdout?.on("data", append);
+    child.stderr?.on("data", append);
+    child.on("error", (err) => {
+      resolve({ ok: false, exitCode: 1, output: err.message });
+    });
+    child.on("close", (code) => {
+      const exitCode = code ?? 1;
+      const output = Buffer.concat(chunks).toString("utf8").trim();
+      resolve({ ok: exitCode === 0, exitCode, output });
+    });
+  });
 }
 
 export async function handleInitCommand(): Promise<number> {
@@ -31,20 +52,102 @@ export async function handleInitCommand(): Promise<number> {
 }
 
 export async function handleRunCommand(args: readonly string[]): Promise<number> {
-  const simulated = args.includes("--dry-run") || args.includes("--simulated");
-  const riskLevel = readFlag(args, "--risk") ?? "LOW";
-  const goal = args
-    .filter((a) => !a.startsWith("--"))
-    .join(" ")
-    .trim();
-  if (!goal) {
-    console.error("Usage: mekong run <goal> [--risk LOW|MEDIUM|HIGH] [--dry-run]");
+  let parsed: ReturnType<typeof parseFlags>;
+  try {
+    parsed = parseFlags(args, {
+      boolean: ["--dry-run", "--simulated", "--help", "-h"],
+      string: ["--risk", "--op", "--args", "--approval", "--cmd"],
+    });
+  } catch (err) {
+    console.error(err instanceof CliFlagError ? err.message : String(err));
     return 1;
   }
 
+  if (getBooleanFlag(parsed, "--help") || getBooleanFlag(parsed, "-h")) {
+    console.log(
+      "Usage: mekong run <goal> [--risk LOW|MEDIUM|HIGH|CRITICAL] [--dry-run|--simulated | --cmd <shell> | --op <operation> [--args '<json>'] [--approval <id>]]",
+    );
+    return 0;
+  }
+
+  const riskLevel = (getStringFlag(parsed, "--risk") ?? "LOW").toUpperCase();
+  if (!VALID_RISK_LEVELS.has(riskLevel)) {
+    console.error(`Invalid --risk value: ${riskLevel} (expected LOW|MEDIUM|HIGH|CRITICAL)`);
+    return 1;
+  }
+
+  const opName = getStringFlag(parsed, "--op");
+  const cmd = getStringFlag(parsed, "--cmd");
+  const rawOpArgs = getStringFlag(parsed, "--args");
+  const approvalId = getStringFlag(parsed, "--approval");
+  const explicitSimulated =
+    getBooleanFlag(parsed, "--dry-run") || getBooleanFlag(parsed, "--simulated");
+
+  if (opName && cmd) {
+    console.error("Cannot combine --op and --cmd in the same run");
+    return 1;
+  }
+
+  let opArgs: Record<string, unknown> = {};
+  if (rawOpArgs !== undefined) {
+    try {
+      const decoded = JSON.parse(rawOpArgs) as unknown;
+      if (!decoded || typeof decoded !== "object" || Array.isArray(decoded)) {
+        console.error("Invalid --args value: expected a JSON object");
+        return 1;
+      }
+      opArgs = decoded as Record<string, unknown>;
+    } catch (err) {
+      console.error(`Invalid --args JSON: ${err instanceof Error ? err.message : String(err)}`);
+      return 1;
+    }
+  }
+
+  const goal = parsed.positionals.join(" ").trim();
+  if (!goal) {
+    console.error(
+      "Usage: mekong run <goal> [--risk LOW|MEDIUM|HIGH|CRITICAL] [--dry-run | --cmd <shell> | --op <operation>]",
+    );
+    return 1;
+  }
+
+  const simulated = explicitSimulated || (!opName && !cmd);
+
   const ctx = await openLocalContext();
   try {
-    const result = await ctx.pev.run({ goal, riskLevel, simulated });
+    const execute = simulated
+      ? undefined
+      : cmd
+        ? async () => runShellCommand(cmd)
+        : async (): Promise<PevStepResult> => {
+            const payload: Record<string, unknown> = {
+              name: opName!,
+              arguments: opArgs,
+            };
+            if (approvalId) payload.approvalId = approvalId;
+            const callResult = (await ctx.gateway.callTool("mcp_call_tool", payload, {
+              owner: ctx.owner,
+              clientId: "cli-agent",
+            })) as { status?: string; httpStatus?: number };
+            const output = JSON.stringify(callResult);
+            if (callResult?.status === "WAITING_APPROVAL") {
+              return { ok: false, exitCode: 1, output, terminalStatus: "WAITING_APPROVAL" };
+            }
+            if (callResult?.status === "DENIED" || callResult?.status === "BLOCKED") {
+              return { ok: false, exitCode: 1, output, terminalStatus: "BLOCKED" };
+            }
+            const httpOk =
+              callResult?.httpStatus === undefined ||
+              (callResult.httpStatus >= 200 && callResult.httpStatus < 300);
+            const ok = callResult?.status === "EXECUTED" && httpOk;
+            return {
+              ok,
+              exitCode: ok ? 0 : 1,
+              output,
+            };
+          };
+
+    const result = await ctx.pev.run({ goal, riskLevel, simulated, execute });
     console.log(JSON.stringify(result, null, 2));
     return result.truthStatus === "VERIFIED_SUCCESS" || result.truthStatus === "SIMULATED" ? 0 : 1;
   } finally {
@@ -54,21 +157,24 @@ export async function handleRunCommand(args: readonly string[]): Promise<number>
 
 export async function handleSophiaCommand(args: readonly string[]): Promise<number> {
   const sub = args[0];
-  if (!sub) {
+  if (!sub || sub === "--help" || sub === "-h") {
     console.error("Usage: mekong sophia <submit|status|verify> ...");
-    return 1;
+    return sub ? 0 : 1;
   }
 
   const ctx = await openLocalContext();
   try {
     if (sub === "submit") {
-      const goal = args
-        .slice(1)
-        .filter((a) => !a.startsWith("--"))
-        .join(" ")
-        .trim();
-      const sourceId = readFlag(args, "--source") ?? "cli";
-      const eventId = readFlag(args, "--event") ?? `evt_${Date.now()}`;
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(args.slice(1), { string: ["--source", "--event"] });
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const goal = parsed.positionals.join(" ").trim();
+      const sourceId = getStringFlag(parsed, "--source") ?? "cli";
+      const eventId = getStringFlag(parsed, "--event") ?? `evt_${Date.now()}`;
       if (!goal) {
         console.error("Usage: mekong sophia submit <goal> [--source <id>] [--event <id>]");
         return 1;
@@ -79,7 +185,14 @@ export async function handleSophiaCommand(args: readonly string[]): Promise<numb
     }
 
     if (sub === "status") {
-      const ticketId = args[1];
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(args.slice(1), {});
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const ticketId = parsed.positionals[0];
       if (!ticketId) {
         console.error("Usage: mekong sophia status <ticketId>");
         return 1;
@@ -90,7 +203,14 @@ export async function handleSophiaCommand(args: readonly string[]): Promise<numb
     }
 
     if (sub === "verify") {
-      const ticketId = args[1];
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(args.slice(1), {});
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const ticketId = parsed.positionals[0];
       if (!ticketId) {
         console.error("Usage: mekong sophia verify <ticketId>");
         return 1;
@@ -141,8 +261,16 @@ export async function handleDoctorCommand(): Promise<number> {
 }
 
 export async function handleLoginCommand(args: readonly string[]): Promise<number> {
-  const endpoint = readFlag(args, "--endpoint") ?? "https://cloud.mekong.dev";
-  const token = readFlag(args, "--token") ?? process.env.MEKONG_CLOUD_TOKEN;
+  let parsed: ReturnType<typeof parseFlags>;
+  try {
+    parsed = parseFlags(args, { string: ["--endpoint", "--token"] });
+  } catch (err) {
+    console.error(err instanceof CliFlagError ? err.message : String(err));
+    return 1;
+  }
+
+  const endpoint = getStringFlag(parsed, "--endpoint") ?? "https://cloud.mekong.dev";
+  const token = getStringFlag(parsed, "--token") ?? process.env.MEKONG_CLOUD_TOKEN;
   if (!token) {
     console.log(
       JSON.stringify(

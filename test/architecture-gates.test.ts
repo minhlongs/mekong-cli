@@ -1,8 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { COMPACT_META_TOOLS, previewOpenApiImport } from "@mekong/core";
+import {
+  type CloudWorkerEnv,
+  createCloudWorkerApp,
+  signCloudBearerToken,
+} from "@mekong/cloud-worker";
+import { COMPACT_META_TOOLS, generateKeyBase64, previewOpenApiImport } from "@mekong/core";
 import { describe, expect, it } from "vitest";
+import { MockD1Database } from "./helpers/d1-mock.js";
 
 function walkTsFiles(dir: string): string[] {
   const out: string[] = [];
@@ -50,6 +56,20 @@ describe("Self-Defending Architecture Gates (v7)", () => {
     }
   });
 
+  it("keeps packages/core/src/index.ts free of node-sqlite exports/imports for Worker bundling", () => {
+    const barrel = readFileSync(resolve("packages/core/src/index.ts"), "utf8");
+    expect(barrel).not.toMatch(/node-sqlite/i);
+    expect(barrel).not.toMatch(/NodeSqliteAdapter/);
+  });
+
+  it("requires .github/workflows/ci.yml to exist", () => {
+    const ciPath = resolve(".github/workflows/ci.yml");
+    expect(existsSync(ciPath)).toBe(true);
+    const content = readFileSync(ciPath, "utf8");
+    expect(content).toContain("pnpm build:worker");
+    expect(content).toContain("pnpm test");
+  });
+
   it("forbids fallback secret literals and explicit : any across packages/", () => {
     const allPkgFiles = walkTsFiles(resolve("packages"));
     const forbiddenLiterals = [
@@ -72,6 +92,120 @@ describe("Self-Defending Architecture Gates (v7)", () => {
     const json = JSON.stringify({ tools: COMPACT_META_TOOLS });
     const estimatedTokens = json.length / 4;
     expect(estimatedTokens).toBeLessThan(2000);
+  });
+
+  it("keeps governed /mcp tools/call strictly <= 6 D1 queries", async () => {
+    const d1 = new MockD1Database();
+    try {
+      await d1.exec(
+        readFileSync(resolve("packages/cloud-worker/migrations/0001_init_raas_schema.sql"), "utf8"),
+      );
+      await d1.exec(
+        readFileSync(
+          resolve("packages/cloud-worker/migrations/0002_v7_vault_and_payments.sql"),
+          "utf8",
+        ),
+      );
+      await d1
+        .prepare("INSERT INTO tenants (id, name, api_key_hash, tier) VALUES (?, ?, ?, ?)")
+        .bind("tenant_gate", "Gate Org", "hash_gate", "pro")
+        .run();
+      await d1
+        .prepare("INSERT INTO credits (tenant_id, amount, reason) VALUES (?, ?, ?)")
+        .bind("tenant_gate", 5, "seed")
+        .run();
+
+      const authSecret = "gate_auth_signing_secret_32_bytes_long";
+      const env: CloudWorkerEnv = {
+        DB: d1,
+        ENVIRONMENT: "test",
+        AUTH_SIGNING_SECRET: authSecret,
+        DATA_ENCRYPTION_KEYS: JSON.stringify({ k1: generateKeyBase64() }),
+        DATA_ENCRYPTION_CURRENT_KEY_ID: "k1",
+        FETCH_POLICY: {
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ code: "00", data: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+        },
+      };
+
+      const app = createCloudWorkerApp();
+      const exp = Math.floor(Date.now() / 1000) + 3600;
+      const manageToken = await signCloudBearerToken(authSecret, {
+        tenantId: "tenant_gate",
+        clientId: "manager-1",
+        scopes: ["vault:manage"],
+        exp,
+      });
+      const invokeToken = await signCloudBearerToken(authSecret, {
+        tenantId: "tenant_gate",
+        clientId: "agent-1",
+        scopes: ["mcp:invoke"],
+        exp,
+      });
+
+      const pack = readFileSync(resolve("packs/vietqr.openapi.yaml"), "utf8");
+      const preview = await previewOpenApiImport(pack, "vietqr");
+      const applyRes = await app.request(
+        "/api/v1/vault/import/apply",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${manageToken}`,
+          },
+          body: JSON.stringify({ spec: pack, name: "vietqr", digest: preview.digest }),
+        },
+        env,
+      );
+      expect(applyRes.status).toBe(201);
+
+      const patchRes = await app.request(
+        "/api/v1/vault/operations/vietqr.list_banks",
+        {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${manageToken}`,
+          },
+          body: JSON.stringify({ quarantined: false, mode: "allow" }),
+        },
+        env,
+      );
+      expect(patchRes.status).toBe(200);
+
+      d1.resetQueryCount();
+      const mcpRes = await app.request(
+        "/mcp",
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${invokeToken}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: {
+              name: "mcp_call_tool",
+              arguments: { name: "vietqr.list_banks", arguments: {} },
+            },
+          }),
+        },
+        env,
+      );
+      expect(mcpRes.status).toBe(200);
+      const mcpJson = (await mcpRes.json()) as {
+        result?: { structuredContent?: { status?: string } };
+      };
+      expect(mcpJson.result?.structuredContent?.status).toBe("EXECUTED");
+      expect(d1.getQueryCount()).toBeLessThanOrEqual(6);
+    } finally {
+      d1.close();
+    }
   });
 
   it("keeps MIT LICENSE, Apache-2.0 third_party notices, and 3 valid OpenAPI packs intact", async () => {

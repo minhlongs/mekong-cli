@@ -6,10 +6,15 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": ["dist"],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./node-sqlite": {
+      "types": "./dist/db/node-sqlite-adapter.d.ts",
+      "import": "./dist/db/node-sqlite-adapter.js"
     }
   },
   "dependencies": {

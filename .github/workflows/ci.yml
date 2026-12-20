@@ -1,0 +1,63 @@
+name: CI
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: ["main", "minhlongs/**"]
+  pull_request:
+
+jobs:
+  verify:
+    name: Build, Typecheck, Lint, Test, Worker Bundle & CLI Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build packages
+        run: pnpm build
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Run conformance & architecture gate tests
+        run: pnpm test
+
+      - name: Dry-run bundle Cloudflare Worker
+        run: pnpm build:worker
+
+      - name: Black-box CLI smoke test
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          test -x packages/cli/dist/bin.js
+          MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js doctor
+          if MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js run "bad flag" --simulate; then
+            echo "Expected unknown flag --simulate to exit non-zero" >&2
+            exit 1
+          fi
+          SIM_OUT="$(MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js run "smoke goal" --risk MEDIUM --dry-run)"
+          echo "$SIM_OUT" | grep -q '"goal": "smoke goal"'
+          echo "$SIM_OUT" | grep -q '"truthStatus": "SIMULATED"'
+          CMD_OUT="$(MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js run "real cmd" --cmd "node -v")"
+          echo "$CMD_OUT" | grep -q '"truthStatus": "VERIFIED_SUCCESS"'
+          echo "$CMD_OUT" | grep -q '"simulated": false'

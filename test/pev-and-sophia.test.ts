@@ -34,6 +34,38 @@ describe("PevRuntime (10 Stages, 12 Truth States, Repair Cap 3)", () => {
     const sim = await pev.run({ goal: "dry run", simulated: true });
     expect(sim.truthStatus).toBe("SIMULATED");
     expect(sim.simulated).toBe(true);
+
+    // Non-simulated run without execute callback MUST NOT fabricate VERIFIED_SUCCESS
+    const noExec = await pev.run({ goal: "no callback" });
+    expect(noExec.truthStatus).toBe("UNAVAILABLE");
+    expect(noExec.simulated).toBe(false);
+
+    // Explicit execute callback that succeeds and verifies returns VERIFIED_SUCCESS
+    const verified = await pev.run({
+      goal: "real execution",
+      execute: async () => ({ ok: true, exitCode: 0, output: "done" }),
+    });
+    expect(verified.truthStatus).toBe("VERIFIED_SUCCESS");
+    expect(verified.simulated).toBe(false);
+    expect(verified.output).toBe("done");
+
+    // Non-retryable terminalStatus (e.g. WAITING_APPROVAL) MUST NOT burn repair retries
+    let approvalCalls = 0;
+    const held = await pev.run({
+      goal: "needs approval",
+      execute: async () => {
+        approvalCalls++;
+        return {
+          ok: false,
+          exitCode: 1,
+          output: '{"status":"WAITING_APPROVAL"}',
+          terminalStatus: "WAITING_APPROVAL",
+        };
+      },
+    });
+    expect(approvalCalls).toBe(1);
+    expect(held.repairAttempts).toBe(0);
+    expect(held.truthStatus).toBe("WAITING_APPROVAL");
   });
 });
 

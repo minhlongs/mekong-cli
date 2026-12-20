@@ -10,7 +10,8 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "build": "tsc -b packages/core packages/cli packages/cloud-worker",
+    "build": "tsc -b packages/core packages/cli packages/cloud-worker && node -e \"import('node:fs').then(fs => fs.chmodSync('packages/cli/dist/bin.js', 0o755))\"",
+    "build:worker": "wrangler deploy --config packages/cloud-worker/wrangler.toml --dry-run --outdir .wrangler/dry-run",
     "typecheck": "tsc -b --noEmit packages/core packages/cli packages/cloud-worker && tsc --noEmit -p tsconfig.test.json",
     "lint": "biome check packages test",
     "lint:fix": "biome check --write packages test",
@@ -22,6 +23,7 @@
     "@cloudflare/workers-types": "^4.20250409.0",
     "@types/node": "^22.15.0",
     "typescript": "^5.9.3",
-    "vitest": "^3.1.4"
+    "vitest": "^3.1.4",
+    "wrangler": "^4.176.0"
   }
 }

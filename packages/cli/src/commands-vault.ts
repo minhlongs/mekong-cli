@@ -1,31 +1,39 @@
 import { existsSync, readFileSync } from "node:fs";
 import { type OperationMode, previewCurlImport, previewOpenApiImport } from "@mekong/core";
 import { openLocalContext } from "./context.js";
+import { CliFlagError, getBooleanFlag, getStringFlag, parseFlags } from "./flags.js";
 
-function readFlag(args: readonly string[], name: string): string | undefined {
-  const idx = args.indexOf(name);
-  if (idx >= 0 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
-    return args[idx + 1];
-  }
-  return undefined;
-}
+const VALID_SCHEMES = new Set(["bearer", "api_key", "basic", "header"]);
 
 export async function handleVaultCommand(args: readonly string[]): Promise<number> {
   const sub = args[0];
-  if (!sub || sub === "--help") {
+  if (!sub || sub === "--help" || sub === "-h") {
     console.log("Usage: mekong vault <import|list|set-credential|approve|policy> [options]");
     return 0;
   }
 
+  const rest = args.slice(1);
+
   if (sub === "import") {
-    const target = args[1];
+    let parsed: ReturnType<typeof parseFlags>;
+    try {
+      parsed = parseFlags(rest, {
+        boolean: ["--preview"],
+        string: ["--name", "--apply"],
+      });
+    } catch (err) {
+      console.error(err instanceof CliFlagError ? err.message : String(err));
+      return 1;
+    }
+
+    const target = parsed.positionals[0];
     if (!target) {
       console.error("Error: specify an OpenAPI file path or cURL command");
       return 1;
     }
-    const nameOverride = readFlag(args, "--name");
-    const applyDigest = readFlag(args, "--apply");
-    const isPreviewOnly = args.includes("--preview") || !applyDigest;
+    const nameOverride = getStringFlag(parsed, "--name");
+    const applyDigest = getStringFlag(parsed, "--apply");
+    const isPreviewOnly = getBooleanFlag(parsed, "--preview") || !applyDigest;
 
     const preview = existsSync(target)
       ? await previewOpenApiImport(readFileSync(target, "utf8"), nameOverride)
@@ -80,7 +88,14 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
   const ctx = await openLocalContext();
   try {
     if (sub === "list") {
-      const tag = readFlag(args, "--tag");
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, { string: ["--tag"] });
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const tag = getStringFlag(parsed, "--tag");
       const connections = await ctx.vault.listConnections(ctx.owner, tag);
       const operations = await ctx.vault.listOperations(ctx.owner, {
         tag,
@@ -91,12 +106,24 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
     }
 
     if (sub === "set-credential") {
-      const connName = args[1];
-      const value = args[2] ?? process.env.MEKONG_CREDENTIAL_VALUE;
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, { string: ["--scheme", "--header"] });
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const connName = parsed.positionals[0];
+      const value = parsed.positionals[1] ?? process.env.MEKONG_CREDENTIAL_VALUE;
       if (!connName || !value) {
         console.error(
-          "Usage: mekong vault set-credential <connection> <value> [--scheme bearer|api_key|header]",
+          "Usage: mekong vault set-credential <connection> <value> [--scheme bearer|api_key|basic|header] [--header <name>]",
         );
+        return 1;
+      }
+      const rawScheme = getStringFlag(parsed, "--scheme") ?? "bearer";
+      if (!VALID_SCHEMES.has(rawScheme)) {
+        console.error(`Invalid --scheme value: ${rawScheme}`);
         return 1;
       }
       const conn = await ctx.vault.getConnection(ctx.owner, connName);
@@ -104,12 +131,8 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
         console.error(`Connection "${connName}" not found`);
         return 1;
       }
-      const scheme = (readFlag(args, "--scheme") ?? "bearer") as
-        | "bearer"
-        | "api_key"
-        | "basic"
-        | "header";
-      const headerName = readFlag(args, "--header");
+      const scheme = rawScheme as "bearer" | "api_key" | "basic" | "header";
+      const headerName = getStringFlag(parsed, "--header");
       const env = await ctx.vault.setCredential(ctx.owner, conn.id, {
         scheme,
         value,
@@ -120,7 +143,14 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
     }
 
     if (sub === "approve") {
-      const opName = args[1];
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, {});
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const opName = parsed.positionals[0];
       if (!opName) {
         console.error("Usage: mekong vault approve <operation>");
         return 1;
@@ -137,8 +167,15 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
     }
 
     if (sub === "policy") {
-      const opName = args[1];
-      const mode = readFlag(args, "--mode") as OperationMode | undefined;
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, { string: ["--mode"] });
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const opName = parsed.positionals[0];
+      const mode = getStringFlag(parsed, "--mode") as OperationMode | undefined;
       if (!opName || !mode || !["allow", "ask", "deny"].includes(mode)) {
         console.error("Usage: mekong vault policy <operation> --mode allow|ask|deny");
         return 1;
@@ -157,18 +194,49 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
 
 export async function handleApproveCommand(args: readonly string[]): Promise<number> {
   const sub = args[0] ?? "list";
+  if (sub === "--help" || sub === "-h") {
+    console.log(
+      "Usage: mekong approve <list | decide <approvalId> [--approve|--deny] [--by <id>]>",
+    );
+    return 0;
+  }
+  const rest = args.slice(1);
   const ctx = await openLocalContext();
   try {
     if (sub === "list") {
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, {});
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      void parsed;
       const items = await ctx.approvals.listApprovals(ctx.owner, "pending");
       console.log(JSON.stringify({ pending: items }, null, 2));
       return 0;
     }
 
     if (sub === "decide") {
-      const approvalId = args[1];
-      const decision = args.includes("--deny") ? "denied" : "approved";
-      const decider = readFlag(args, "--by") ?? "human-cli";
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, {
+          boolean: ["--approve", "--deny"],
+          string: ["--by"],
+        });
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const hasApprove = getBooleanFlag(parsed, "--approve");
+      const hasDeny = getBooleanFlag(parsed, "--deny");
+      if (hasApprove && hasDeny) {
+        console.error("Cannot combine --approve and --deny");
+        return 1;
+      }
+      const approvalId = parsed.positionals[0];
+      const decision = hasDeny ? "denied" : "approved";
+      const decider = getStringFlag(parsed, "--by") ?? "human-cli";
       if (!approvalId) {
         console.error("Usage: mekong approve decide <approvalId> [--approve|--deny] [--by <id>]");
         return 1;
