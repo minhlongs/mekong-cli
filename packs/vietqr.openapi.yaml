@@ -1,0 +1,57 @@
+openapi: 3.1.0
+info:
+  title: VietQR Napas 247
+  version: 2.0.0
+  description: Declarative OpenAPI 3.1 pack for VietQR domestic bank transfer QR generation and bank lookup.
+servers:
+  - url: https://api.vietqr.io
+tags:
+  - name: vn-bizops
+  - name: payments
+components:
+  securitySchemes:
+    apiKeyAuth:
+      type: apiKey
+      in: header
+      name: x-api-key
+paths:
+  /v2/banks:
+    get:
+      operationId: list_banks
+      summary: List supported Vietnamese Napas 247 banks
+      tags: [vn-bizops]
+      x-mekong-risk: LOW
+      x-mekong-projection: $.data[*].shortName
+      responses:
+        "200":
+          description: Supported bank list
+  /v2/generate:
+    post:
+      operationId: generate_qr
+      summary: Generate EMVCo dynamic VietQR payment request
+      tags: [vn-bizops, payments]
+      x-mekong-risk: MEDIUM
+      x-mekong-projection: $.code,$.data.qrDataURL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accountNo, accountName, acqId, amount, addInfo]
+              properties:
+                accountNo:
+                  type: string
+                accountName:
+                  type: string
+                acqId:
+                  type: integer
+                amount:
+                  type: integer
+                addInfo:
+                  type: string
+                template:
+                  type: string
+      responses:
+        "200":
+          description: Generated VietQR payload

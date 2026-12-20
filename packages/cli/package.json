@@ -1,0 +1,13 @@
+{
+  "name": "mekong",
+  "version": "7.0.0",
+  "description": "Mekong CLI v7 — 100% open-source offline-first agent runtime, API Vault, and MCP gateway CLI",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "mekong": "./dist/bin.js"
+  },
+  "dependencies": {
+    "@mekong/core": "workspace:*"
+  }
+}

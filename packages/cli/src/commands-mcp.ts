@@ -1,0 +1,173 @@
+import { createServer } from "node:http";
+import { createInterface } from "node:readline";
+import { type JsonRpcRequest, callRemoteMcp, handleMcpJsonRpc } from "@mekong/core";
+import { NODE_SAFE_FETCH_POLICY, openLocalContext } from "./context.js";
+
+const MAX_HTTP_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+function readFlag(args: readonly string[], name: string): string | undefined {
+  const idx = args.indexOf(name);
+  if (idx >= 0 && args[idx + 1] && !args[idx + 1]!.startsWith("--")) {
+    return args[idx + 1];
+  }
+  return undefined;
+}
+
+function isAllowedLocalOrigin(origin: string, port: number): boolean {
+  return (
+    origin === `http://127.0.0.1:${port}` ||
+    origin === `http://localhost:${port}` ||
+    origin === `http://[::1]:${port}`
+  );
+}
+
+export async function handleMcpCommand(args: readonly string[]): Promise<number> {
+  const sub = args[0];
+  if (!sub || sub === "--help") {
+    console.log(
+      "Usage: mekong mcp <serve --stdio|--http [--port 8787] [--profile <tag>] | connect <url>>",
+    );
+    return 0;
+  }
+
+  if (sub === "connect") {
+    const url = args[1];
+    if (!url) {
+      console.error("Usage: mekong mcp connect <https-url>");
+      return 1;
+    }
+    const res = await callRemoteMcp(
+      url,
+      { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      { policy: NODE_SAFE_FETCH_POLICY },
+    );
+    console.log(JSON.stringify(res, null, 2));
+    return 0;
+  }
+
+  if (sub === "serve") {
+    const profile = readFlag(args, "--profile");
+    const useHttp = args.includes("--http");
+    const ctx = await openLocalContext();
+
+    if (!useHttp) {
+      const rl = createInterface({ input: process.stdin, crlfDelay: Number.POSITIVE_INFINITY });
+      for await (const line of rl) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const req = JSON.parse(trimmed) as JsonRpcRequest;
+          const res = await handleMcpJsonRpc(ctx.gateway, req, {
+            owner: ctx.owner,
+            clientId: "stdio-agent",
+            profile,
+          });
+          process.stdout.write(`${JSON.stringify(res)}\n`);
+        } catch (err) {
+          process.stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: null,
+              error: { code: -32700, message: err instanceof Error ? err.message : "Parse error" },
+            })}\n`,
+          );
+        }
+      }
+      await ctx.close();
+      return 0;
+    }
+
+    const rawPort = readFlag(args, "--port") ?? "8787";
+    const port = Number.parseInt(rawPort, 10);
+    if (!/^\d+$/.test(rawPort) || port < 1 || port > 65535) {
+      await ctx.close();
+      console.error(`Invalid port: ${rawPort} (expected integer 1..65535)`);
+      return 1;
+    }
+
+    const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`]);
+
+    const server = createServer((req, res) => {
+      // Prevent DNS rebinding & cross-origin browser requests per MCP Streamable HTTP security spec
+      const host = req.headers.host?.toLowerCase();
+      if (!host || !allowedHosts.has(host)) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden_host" }));
+        return;
+      }
+      const origin = req.headers.origin;
+      if (origin && !isAllowedLocalOrigin(origin.toLowerCase(), port)) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "forbidden_origin" }));
+        return;
+      }
+
+      if (req.method !== "POST" || req.url !== "/mcp") {
+        res.writeHead(404, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      let aborted = false;
+
+      req.on("data", (c: Buffer) => {
+        if (aborted) return;
+        totalBytes += c.byteLength;
+        if (totalBytes > MAX_HTTP_BODY_BYTES) {
+          aborted = true;
+          res.writeHead(413, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "payload_too_large" }));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+
+      req.on("end", () => {
+        if (aborted) return;
+        void (async () => {
+          try {
+            const payload = JSON.parse(Buffer.concat(chunks).toString("utf8")) as JsonRpcRequest;
+            const rpcRes = await handleMcpJsonRpc(ctx.gateway, payload, {
+              owner: ctx.owner,
+              clientId: "http-agent",
+              profile,
+            });
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify(rpcRes));
+          } catch (err) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: null,
+                error: { code: -32700, message: err instanceof Error ? err.message : "Bad JSON" },
+              }),
+            );
+          }
+        })();
+      });
+    });
+
+    const shutdown = () => {
+      server.close(() => {
+        void ctx.close();
+      });
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+
+    await new Promise<void>((resolve) => {
+      server.listen(port, "127.0.0.1", () => {
+        console.log(`Mekong MCP Streamable HTTP listening on http://127.0.0.1:${port}/mcp`);
+        resolve();
+      });
+    });
+    return 0;
+  }
+
+  console.error(`Unknown mcp subcommand: ${sub}`);
+  return 1;
+}

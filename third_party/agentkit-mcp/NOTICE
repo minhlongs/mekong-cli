@@ -1,0 +1,20 @@
+Mekong CLI v7 — Third-Party Attribution Notice
+
+This repository includes patterns and security primitives adapted from:
+
+  bestagentkits/agentkit-mcp
+  https://github.com/bestagentkits/agentkit-mcp
+  Commit: f11fdfb9511fbafd0a5909ee31e1903f7210b4b6
+  License: Apache License 2.0 (see LICENSE-APACHE-2.0 in this directory)
+
+Adapted primitives in packages/core/src/:
+- vault/credential-vault.ts: Keyring AES-256-GCM envelope encryption with AAD binding
+  and rotation detection.
+- net/safe-fetch.ts & net/ip.ts: Hop-by-hop redirect checks, private/CGNAT/link-local
+  IP & RFC2606/local-suffix SSRF guard, streaming byte cap, and fail-closed cross-origin
+  credential redirect blocking.
+- mcp/gateway.ts & mcp/bm25.ts: Compact meta-tool discovery (< 2,000 estimated tokens)
+  with BM25 top-5 search and on-demand schema loading.
+- vault/api-vault.ts, vault/importers.ts & governance/approval-service.ts: Unified
+  'mcp' | 'rest' catalog, digest-bound OpenAPI/cURL preview->apply with literal secret
+  stripping, destination-fingerprint re-quarantine, and Separation of Duties enforcement.

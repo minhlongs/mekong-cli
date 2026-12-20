@@ -1,1 +1,0 @@
-"""Mekong PROPRIETARY engine layer."""
