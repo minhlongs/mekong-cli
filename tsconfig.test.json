@@ -1,0 +1,14 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node", "@cloudflare/workers-types"],
+    "paths": {
+      "@mekong/core/node-sqlite": ["./packages/core/src/db/node-sqlite-adapter.ts"],
+      "@mekong/core": ["./packages/core/src/index.ts"],
+      "@mekong/cli": ["./packages/cli/src/bin.ts"],
+      "@mekong/cloud-worker": ["./packages/cloud-worker/src/index.ts"]
+    }
+  },
+  "include": ["test/**/*.ts"]
+}

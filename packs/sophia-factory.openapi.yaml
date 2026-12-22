@@ -1,0 +1,58 @@
+openapi: 3.1.0
+info:
+  title: Sophia AI Factory
+  version: 1.0.0
+  description: Declarative OpenAPI 3.1 pack for Sophia AI Factory execution tickets and status callbacks.
+servers:
+  - url: https://factory.sophia.ai
+tags:
+  - name: sophia
+  - name: core
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /v1/tickets:
+    post:
+      operationId: submit_factory_ticket
+      summary: Submit a SophiaExecutionContractV1 ticket for execution
+      tags: [sophia]
+      x-mekong-risk: MEDIUM
+      x-mekong-projection: $.ticketId,$.truthStatus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sourceId, eventId, goal]
+              properties:
+                sourceId:
+                  type: string
+                eventId:
+                  type: string
+                goal:
+                  type: string
+                callbackUrl:
+                  type: string
+      responses:
+        "201":
+          description: Ticket admitted
+  /v1/tickets/{ticketId}/status:
+    get:
+      operationId: get_factory_ticket_status
+      summary: Fetch 4-axis SophiaOutcomeEnvelope for a ticket
+      tags: [sophia, core]
+      x-mekong-risk: LOW
+      x-mekong-projection: $.truthStatus,$.verifiedSuccessClaimPermitted
+      parameters:
+        - name: ticketId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Outcome envelope

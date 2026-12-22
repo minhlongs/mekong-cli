@@ -1,172 +1,34 @@
-# Claude agent files (do not commit agent personalities)
-.claude/_integration/commands/*.md
-
-# Python artifacts
-__pycache__/
-*.pyc
-*.pyo
-*.egg-info/
-.eggs/
-*.egg
-*.manifest
-*.spec
-pip-wheel-metadata/
-*.whl
-.coverage
-.coverage.*
-.cache/
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.hypothesis/
-.tox/
-.venv/
-venv/
-env/
-ENV/
-.eggs/
-*.log
-
-# Distribution / packaging
-.Python
-.pdm.toml
-.pdm-python
-.pdm-build/
-*.mo
-*.pot
-
-# Development / IDE
-.idea/
-.vscode/
-*.swp
-*.swo
-*~
-.DS_Store
-
-# OS / system
-Thumbs.db
-.DS_Store
-.DS_Store?
-._*
-.Spotlight-V100
-.Trashes
-ehthumbs.db
-Desktop.ini
-
-# Build outputs
-dist/
-build/
-# Exception: src/cli/commands/build/ is a tracked SOURCE directory (the
-# `mekong build` CLI command), not a build output — the rule above would
-# otherwise swallow it and break fresh clones/worktrees.
-!src/cli/commands/build/
-!src/cli/commands/build/*.py
-*.whl
-*.egg-info/
-
-# TypeScript / Node
+# Dependencies
 node_modules/
-.next/
-.turbo/
-.vite/
-.astro/
-coverage/
-.nyc_output/
+.pnpm-store/
 
-# Env / secrets
+# Build & TypeScript outputs
+dist/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+.vitest/
+
+# Local SQLite & runtime state
+.mekong/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Wrangler & Cloudflare local state
+.wrangler/
+.dev.vars
 .env
 .env.*
 !.env.example
-.env.local
-.env.secrets
-.env.test
-*.p12
-*.pfx
-sentryclirc
 
-# scratch
-test_write.txt
-_test*.py
-*.bak
-*.tmp
-*.backup
-usage_*.json
-tsc-errors.txt
-
-# Token/credential scratch
-tokens/
-*.token
-*.key
-*.pem
-*.p12
-*.pfx
-
-# Runtime logs
-logs/
-
-# Private / internal workspace
-.claude/
-!.claude/_pipeline/scripts/
-!.claude/_pipeline/hooks/lib/ck-config-utils.cjs
-!.claude/_pipeline/hooks/lib/__tests__/
-!.claude/_pipeline/hooks/lib/__tests__/**
-.agents/*
-!.agents/skills/
-!.agents/skills/**
-!.agents/subagents/
-!.agents/subagents/**
-!.agents/hooks.json
-!.agents/mcp_config.json
-.archive/
-.orchestrate/
-.mekong/*
-!.mekong/company.json
-apps/*
-!apps/dashboard/
-!apps/dashboard/app/
-!apps/dashboard/app/**
-apps/dashboard/.env*
-!apps/dashboard/.env.local.example
-apps/nhipdieuxanh-orchestrator/
-/app/
-billing/
-.venv-seed/
-data/
-.gitguardian.yaml
-.ck.json
-.cto-reports/
-.ci/
-.codex/
-.cto-reports/
-.zenos/
-ZENOS.md
-zenos-redesign-plan.md
-.bin/
-.devcontainer/
-.linters/
-.markdownlint-cli2.json
-.pre-commit-config.yaml
-.python-version
-.ropeproject
-.ruff_cache/
-.vscode-test/
-bin/
-calibre/
-mock_*/
-mock_*/
-mocks/
-playwright-report/
-test-results/
-tmp/
-tmp/
-trash/
-windsurf/
-.bak
-
-# Google Stitch MCP generator scripts — contain a hardcoded API key, never commit
-scripts/generate_screen_*.py
-
-# Stitch working artifacts read by scripts/verify_site_public.py via ROOT_DIR — must stay at repo root
-next-prompt.md
-stitch.json
+# OS & editor
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/

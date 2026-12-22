@@ -1,0 +1,14 @@
+{
+  "name": "@mekong/cloud-worker",
+  "version": "7.0.0",
+  "description": "Mekong Cloud v7 — Hono + Cloudflare Workers + D1 hosted MCP, API Vault, Approval Inbox, and fail-closed Credits Billing",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "dependencies": {
+    "@mekong/core": "workspace:*",
+    "hono": "^4.7.6",
+    "zod": "^3.24.2"
+  }
+}

@@ -1,0 +1,55 @@
+openapi: 3.1.0
+info:
+  title: Zalo Official Account
+  version: 3.0.0
+  description: Declarative OpenAPI 3.1 pack for Zalo OA customer messaging and follower queries.
+servers:
+  - url: https://openapi.zalo.me
+tags:
+  - name: vn-bizops
+  - name: messaging
+components:
+  securitySchemes:
+    oaAccessToken:
+      type: apiKey
+      in: header
+      name: access_token
+paths:
+  /v2.0/oa/getoa:
+    get:
+      operationId: get_oa_profile
+      summary: Fetch Zalo Official Account profile metadata
+      tags: [vn-bizops]
+      x-mekong-risk: LOW
+      x-mekong-projection: $.data.name,$.data.oa_id
+      responses:
+        "200":
+          description: OA metadata
+  /v3.0/oa/message/cs:
+    post:
+      operationId: send_customer_message
+      summary: Send a customer service text message to a Zalo OA follower
+      tags: [vn-bizops, messaging]
+      x-mekong-risk: HIGH
+      x-mekong-projection: $.error,$.data.message_id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [recipient, message]
+              properties:
+                recipient:
+                  type: object
+                  properties:
+                    user_id:
+                      type: string
+                message:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+      responses:
+        "200":
+          description: Message delivery receipt

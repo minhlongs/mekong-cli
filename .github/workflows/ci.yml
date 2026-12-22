@@ -1,140 +1,63 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: ["main", "minhlongs/**"]
   pull_request:
-    types: [opened, synchronize, reopened]
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
-  # ------------------------------------------------------------------
-  # JOB 1: BACKEND (Python / PEV Engine / CLI Core)
-  # ------------------------------------------------------------------
-  backend:
-    name: Backend (Python 3.11+)
+  verify:
+    name: Build, Typecheck, Lint, Test, Worker Bundle & CLI Smoke
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.12"]
-
     steps:
-      - name: Check out code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
+          version: 9.15.0
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          # Pin ruff 0.15.x (same band as gates.yml / test.yml). Locked so a
-          # future ruff>=0.16 cannot visit the ruleset and land a one-line green.
-          pip install "ruff>=0.15,<0.16" pytest pytest-asyncio pytest-cov anyio "httpx<0.28"
-          pip install -e .
-
-      - name: Verify CLI entry point
-        run: mekong --help
-        continue-on-error: true
-        env:
-          PYTHONPATH: ${{ github.workspace }}
-          JWT_SECRET: ${{ secrets.JWT_SECRET || 'ci-test-placeholder' }}
-
-      # Lint, type-check, tests, and coverage are owned by gates.yml (g1/g3).
-      # This job only verifies the build/install succeeds cleanly.
-      - name: Smoke build check
-        run: python -c "import src; print('src package importable')"
-        continue-on-error: true
-        env:
-          PYTHONPATH: ${{ github.workspace }}
-
-  # ------------------------------------------------------------------
-  # JOB 2: TYPESCRIPT PACKAGES (public packages/* only, never apps/)
-  # ------------------------------------------------------------------
-  typescript:
-    name: TypeScript Packages
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 22
-          # No `cache: pnpm` — the repo has no pnpm-lock.yaml, so the cache
-          # step hard-fails before install even runs.
+          node-version: "22"
+          cache: pnpm
 
-      - name: Install dependencies (public packages only)
-        # Non-blocking: the repo has no pnpm-lock.yaml and packages/ is a
-        # partial monorepo snapshot, so a full workspace install can fail on
-        # registry/network issues unrelated to this PR. The typecheck/test/
-        # build steps below are already non-blocking for the same reason.
-        run: pnpm install --filter "./packages/**" --no-frozen-lockfile
-        continue-on-error: true
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
 
-      - name: Type check (mekong-engine)
-        run: pnpm --filter mekong-engine typecheck
-        continue-on-error: true
+      - name: Build packages
+        run: pnpm build
 
-      - name: Run tests (mekong-engine)
-        run: pnpm --filter mekong-engine test
-        continue-on-error: true
+      - name: Typecheck
+        run: pnpm typecheck
 
-      - name: Build (mekong-engine)
-        run: pnpm --filter mekong-engine build
-        continue-on-error: true
+      - name: Lint
+        run: pnpm lint
 
-  # ------------------------------------------------------------------
-  # JOB 3: SECURITY SCAN
-  # ------------------------------------------------------------------
-  security:
-    name: Security Scan
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+      - name: Run conformance & architecture gate tests
+        run: pnpm test
 
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v4
+      - name: Dry-run bundle Cloudflare Worker
+        run: pnpm build:worker
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install security tools
+      - name: Black-box CLI smoke test
         run: |
-          python -m pip install --upgrade pip
-          pip install bandit
-
-      # Full security scan (bandit, semgrep, trivy) owned by gates.yml g2.
-      # ci.yml retains only the secret-detection grep (fast, no extra deps).
-      - name: Check for hardcoded secrets in src/
-        run: |
-          echo "Scanning for hardcoded secrets..."
-          if grep -rEn "(API_KEY|SECRET|PASSWORD)\s*=\s*['\"][^'\"]{8,}['\"]" src/ \
-              --include="*.py" \
-              | grep -v "os\.getenv\|os\.environ\|\.env\|test\|example" ; then
-            echo "ERROR: Hardcoded secrets detected in src/"
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          test -x packages/cli/dist/bin.js
+          MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js doctor
+          if MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js run "bad flag" --simulate; then
+            echo "Expected unknown flag --simulate to exit non-zero" >&2
             exit 1
           fi
-          echo "OK: No hardcoded secrets found"
-
-  # raas-gateway tests: run locally (apps/ is gitignored)
-  # cd apps/raas-gateway && pnpm test
+          SIM_OUT="$(MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js run "smoke goal" --risk MEDIUM --dry-run)"
+          echo "$SIM_OUT" | grep -q '"goal": "smoke goal"'
+          echo "$SIM_OUT" | grep -q '"truthStatus": "SIMULATED"'
+          CMD_OUT="$(MEKONG_HOME="$TMP_HOME" ./packages/cli/dist/bin.js run "real cmd" --cmd "node -v")"
+          echo "$CMD_OUT" | grep -q '"truthStatus": "VERIFIED_SUCCESS"'
+          echo "$CMD_OUT" | grep -q '"simulated": false'

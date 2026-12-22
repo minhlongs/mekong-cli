@@ -1,218 +1,124 @@
-# Mekong CLI — AI-Powered Business Operations for Vietnam
+# Mekong CLI v7
 
-[![English](https://img.shields.io/badge/Language-English-blue.svg)](#)
-[![Tiếng Việt](https://img.shields.io/badge/Ngôn%20Ngữ-Tiếng%20Việt-red.svg)](README.vi.md)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Open-Core: 25/25 Ready](https://img.shields.io/badge/Open--Core-25%2F25%20Ready-brightgreen.svg)](#25-step-open-core-architecture)
-[![CycloneDX 1.5](https://img.shields.io/badge/SBOM-CycloneDX%201.5-blueviolet.svg)](#)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](#)
-[![Dual-Rail: VietQR + NOWPayments](https://img.shields.io/badge/Dual--Rail-VietQR%20%7C%20NOWPayments-success.svg)](#commercial-raas-pricing--dual-rail-checkout)
+100% open-source (MIT) TypeScript agent runtime, encrypted API Vault, compact MCP gateway, and Cloudflare Workers + D1 hosted control plane.
 
-> Open-source autonomous AI runtime for Solo Companies, Solo Vibe Coders, and Vietnamese SMEs.
-> Run a full back-office team with AI agents — accounting, tax compliance, marketing video generation, and customer communication — all operating on your own infrastructure.
+## Architecture & Business Model
 
----
+| Package | Runtime | Purpose |
+|---|---|---|
+| `packages/core` (`@mekong/core`) | Portable (Node 22+ & Cloudflare Workers) | `SqlDatabase`, AES-256-GCM `CredentialVault`, SSRF-safe `safeFetch`, `Governance` + SoD `ApprovalService`, `PevRuntime`, `SophiaExecutionContractV1`, `ApiVault`, `CompactMcpGateway` |
+| `packages/cli` (`mekong`) | Node 22.13+ (`node:sqlite`) | 100% offline-capable CLI (`init`, `run`/`cook`, `mcp`, `vault`, `approve`, `sophia`, `doctor`, `login`, `--version`). Zero DRM, zero cloud login required. |
+| `packages/cloud-worker` (`@mekong/cloud-worker`) | Cloudflare Workers + D1 + Hono | Hosted Streamable HTTP `/mcp`, `/api/v1/*` management & approval inbox, `/api/v1/billing/*` fail-closed credits ledger (Polar / MoMo / VNPAY / VietQR). |
+| `packs/` | OpenAPI 3.1 YAML | Declarative reference packs: `vietqr.openapi.yaml`, `zalo-oa.openapi.yaml`, `sophia-factory.openapi.yaml`. |
 
-## What is Mekong CLI?
+### Free Forever (MIT Local CLI) vs Hosted Control Plane (Mekong Cloud)
 
-Mekong CLI is an **open-source autonomous runtime** designed for Vietnamese one-person companies and small businesses. One operator delegates business goals to specialized AI agents that plan, execute, verify, repair, and pay for tools — running locally or across managed cloud workers.
+- **Free Forever (Self-Hosted Local CLI)**: `@mekong/cli` + `@mekong/core` run 100% locally on Node 22.13+ `node:sqlite` with BYOK, local AES-256-GCM encrypted API Vault (`$MEKONG_HOME/keyring.json`, `0600`), stdio/Streamable HTTP MCP server, and Sophia contract verification. Zero telemetry lock-in, zero DRM, zero mandatory cloud login.
+- **Hosted Control Plane (Mekong Cloud)**: `@mekong/cloud-worker` on Cloudflare Workers + D1 provides multi-tenant Streamable HTTP `/mcp`, out-of-band approval inbox (`WAITING_APPROVAL`), Sophia webhook relay, and fail-closed tenant credits billing (Polar, MoMo, VNPAY, VietQR).
 
-It directly powers the AI enterprise platform [mekongmind.com](https://www.mekongmind.com).
+## Quickstart (Self-Hosted Local CLI)
 
-### Three Core Business Funnels
-
-1. **Zalo OA (`zalo_oa`)** — Automated customer communication, real-time messaging, and lead capture via Zalo Official Account.
-2. **Tax & Accounting (`thue_dnvn` / `ke_toan`)** — Full Vietnamese regulatory compliance: TNCN (Personal Income Tax), TNDN (Corporate Income Tax), GTGT (VAT), and Decree 123 / Circular 78 (`TT78`) electronic invoice issuance.
-3. **AI Video Factory (`sophia`)** — Automated AI marketing video generation pipelines running on edge infrastructure.
-
-Across all funnels, **190 Typer CLI command groups** are wired through `build_app()` (`python3 -c "from src.cli.app_setup import build_app; print(len(build_app().registered_groups))"`), guided by our deterministic Plan-Execute-Verify (PEV) harness.
-
----
-
-## 25-Step Open-Core Architecture
-
-Mekong CLI strictly adopts the **25-Step Open-Core Architecture**, separating the MIT-licensed local autonomous runtime from the enterprise Cloud RaaS (Robot-as-a-Service) Control Plane. This catalog is cryptographically audited and validated at 100% readiness via `src/core/opencore/phase_560_opencore_saas_readiness_engine.py`.
-
-```
-                    ┌────────────────────────────────────────────────────────┐
-                    │               Mekong CLI (MIT Open-Core)               │
-                    │   Local Runtime • CapabilityBus • BYOK • 190 Groups    │
-                    └───────────────────────────┬────────────────────────────┘
-                                                │
-                          PLG Upsell Bridge / BYOK / Status Polling
-                                                │
-                                                ▼
-                    ┌────────────────────────────────────────────────────────┐
-                    │               Cloud RaaS Control Plane                 │
-                    │     HMAC-SHA256 RAAS_LICENSE_KEY • MCUBilling          │
-                    │  Dual-Rail Checkout: VietQR (Napas) | NOWPayments (USDT)│
-                    │  Multi-Tenant RBAC • Immutable TT78/SOC2 Audit Ledger  │
-                    └────────────────────────────────────────────────────────┘
-```
-
-The 25 canonical steps across 5 lifecycle phases:
-
-### Phase 1: `PHASE_1_SPLIT_AND_HYGIENE`
-| Step | Canonical Slug | MIT Open-Core (OSS) | Cloud RaaS (EE / SaaS) |
-|:---:|:---|:---|:---|
-| 01 | `git-history-secret-purge` | Clean commit history without credentials | Zero leaked production keys |
-| 02 | `oss-vs-ee-directory-split` | `src/core` + `src/cli` (MIT Public) | `apps/` + `billing/` private isolation |
-| 03 | `gitignore-quarantine-lock` | Strict `.gitignore` quarantine guardrails | Private tenant data blocked from git |
-| 04 | `env-example-byok-template` | `.env.example` BYOK config template | Managed cloud environment vault |
-| 05 | `mit-license-and-sbom` | MIT `LICENSE` + CycloneDX 1.5 SBOM | Commercial SLA & enterprise terms |
-
-### Phase 2: `PHASE_2_PLUGIN_AND_SEAMS`
-| Step | Canonical Slug | MIT Open-Core (OSS) | Cloud RaaS (EE / SaaS) |
-|:---:|:---|:---|:---|
-| 06 | `capability-bus-interfaces` | `CapabilityBus` protocol (`InMemoryCapabilityBus`) | Managed cloud providers & swarms |
-| 07 | `byok-local-adapters` | User-supplied LLM API keys (BYOK) | Zero-config hosted inference |
-| 08 | `cloud-bridge-webhooks` | `WatcherBridge` client & event stubs | Hosted webhook ingestion & distribution |
-| 09 | `local-sandbox-runtime` | Single-operator CLI sandbox execution | Multi-region cloud worker pool |
-| 10 | `versioned-openapi-sdk` | Public SDK client & OpenAPI schemas | Metered API gateway (`api.cashclaw.cc`) |
-
-### Phase 3: `PHASE_3_CLOUD_CONTROL_PLANE`
-| Step | Canonical Slug | MIT Open-Core (OSS) | Cloud RaaS (EE / SaaS) |
-|:---:|:---|:---|:---|
-| 11 | `jwt-license-gate` | Local bypass in test harness | FastAPI HMAC-SHA256 `license_gate` |
-| 12 | `mcu-credit-metering` | Mock local credit balance ledger | `MCUBilling` + HTTP 402 recharge flow |
-| 13 | `tiered-rate-limiting` | Unthrottled single-user local runs | Strict tier limits (`BASIC` to `MASTER`) |
-| 14 | `managed-worker-queues` | In-memory synchronous / async task queues | Redis Cluster + Cloudflare Durable Objects |
-| 15 | `encrypted-key-vault` | Local `.env` storage with sanitizers | Cloud KMS-encrypted tenant credential vault |
-
-### Phase 4: `PHASE_4_ENTERPRISE_MONETIZATION`
-| Step | Canonical Slug | MIT Open-Core (OSS) | Cloud RaaS (EE / SaaS) |
-|:---:|:---|:---|:---|
-| 16 | `multi-tenant-rbac-isolation` | Single local operator profile | Multi-tenant organization isolation + RBAC |
-| 17 | `compliance-audit-ledger` | Structured stdout logs & trace telemetry | Immutable TT78 / SOC2 SHA-256 audit ledger |
-| 18 | `always-on-cloud-daemon` | Foreground CLI command run | 24/7 autonomous cloud daemon with 99.9% SLA |
-| 19 | `strategy-recipe-marketplace` | Local & community recipes | Curated enterprise alpha recipe marketplace |
-| 20 | `payment-webhook-activation` | `PaymentProvider` interface abstraction | Replay-safe Dual-Rail IPN (VietQR / NOWPayments) |
-
-### Phase 5: `PHASE_5_PLG_GROWTH_AND_GOVERNANCE`
-| Step | Canonical Slug | MIT Open-Core (OSS) | Cloud RaaS (EE / SaaS) |
-|:---:|:---|:---|:---|
-| 21 | `sixty-second-quickstart` | 60-second clone & run (`git clone + mekong`)| 1-click cloud workspace provisioning |
-| 22 | `cli-to-cloud-upsell-prompt` | Quota warning banner on credit depletion | Seamless `recharge_url` upgrade experience |
-| 23 | `ci-leak-and-loc-gate` | Pre-commit ruff, LOC checks (`<= 185 LOC`) | Automated boundary enforcement in CI |
-| 24 | `public-benchmark-trust-badge` | Reproducible pytest test suite | Enterprise trust verification & telemetry |
-| 25 | `cla-and-trademark-policy` | Open-source PR contribution guide (`CLA`) | Protected trademark & commercial SaaS rights |
-
----
-
-## 60-Second Quickstart (Step 21: `sixty-second-quickstart`)
-
-Get running in less than a minute on macOS or Linux:
+Requires Node `>= 22.13.0` and `pnpm@9.15.0`.
 
 ```bash
-# 1. Clone repository
-git clone https://github.com/minhlongs/mekong-cli.git
-cd mekong-cli
+pnpm install
+pnpm build
+pnpm test
 
-# 2. Initialize environment & shell wrapper
-source scripts/shell-init.sh
+# Check CLI version and local environment
+node packages/cli/dist/bin.js --version
+node packages/cli/dist/bin.js doctor
 
-# 3. Configure Bring-Your-Own-Key (BYOK)
-export LLM_BASE_URL="https://openrouter.ai/api/v1"
-export LLM_API_KEY="sk-or-v1-your-key-here"
-export LLM_MODEL="anthropic/claude-sonnet-4"
+# Initialize local SQLite database and 0600 keyring in $MEKONG_HOME (default: ./.mekong)
+node packages/cli/dist/bin.js init
 
-# 4. Run the CLI
-mekong
+# Preview an OpenAPI pack import (strips literal secrets, emits deterministic SHA-256 digest)
+node packages/cli/dist/bin.js vault import packs/vietqr.openapi.yaml --name vietqr --preview
+
+# Apply with digest, approve an operation, and retarget base URL safely (auto re-quarantines)
+node packages/cli/dist/bin.js vault import packs/vietqr.openapi.yaml --name vietqr --apply <digest>
+node packages/cli/dist/bin.js vault approve vietqr.list_banks
+node packages/cli/dist/bin.js vault retarget vietqr --base-url https://sandbox.vietqr.io
+
+# Serve Compact MCP locally over stdio or loopback Streamable HTTP
+node packages/cli/dist/bin.js mcp serve --stdio --profile vn-bizops
+node packages/cli/dist/bin.js mcp serve --http --port 8787 --profile vn-bizops
+
+# Call a remote authenticated Streamable HTTP MCP endpoint
+MEKONG_MCP_TOKEN="<bearer>" node packages/cli/dist/bin.js mcp connect https://mcp.agentkit.best/mcp \
+  --profile vn-bizops --call mcp_list_servers --args '{}'
 ```
 
-### Try an Autonomous Goal:
+## CLI Command Reference (`v7.0.0`)
+
+| Command | Usage | Notes |
+|---|---|---|
+| `--version`, `-v` | `mekong --version` | Prints `7.0.0` and exits `0`. |
+| `init` | `mekong init` | Initializes `$MEKONG_HOME/mekong.db` and `keyring.json` (`0600`). |
+| `run` / `cook` | `mekong run <goal> [--risk LOW\|MEDIUM\|HIGH\|CRITICAL] [--dry-run \| --cmd <shell> \| --op <op> [--args '<json>'] [--approval <id>]]` | Executes through the 10-stage `PevRuntime`. |
+| `vault import` | `mekong vault import <openapi-or-curl> [--preview \| --name <name> --apply <digest>]` | Two-phase digest-locked import; new operations default to `quarantined: true`, `mode: ask`. |
+| `vault list` | `mekong vault list [--tag <tag>]` | Lists connections and operations (including quarantined). |
+| `vault set-credential` | `mekong vault set-credential <conn> <value> [--scheme bearer\|api_key\|basic\|header] [--header <name>]` | Encrypts credential with AES-256-GCM; supports `MEKONG_CREDENTIAL_VALUE` env var. |
+| `vault approve` | `mekong vault approve <operation>` | Removes quarantine on a reviewed operation. |
+| `vault policy` | `mekong vault policy <operation> --mode allow\|ask\|deny` | Sets execution policy mode for an operation. |
+| `vault retarget` | `mekong vault retarget <conn> [--base-url <url>] [--header <name>]` | Updates destination URL/header, re-quarantines affected operations, and expires pending/approved approvals. |
+| `approve` | `mekong approve <list \| decide <id> [--approve\|--deny] [--by <id>]>` | Manages out-of-band `WAITING_APPROVAL` requests with Separation of Duties. |
+| `mcp serve` | `mekong mcp serve [--stdio \| --http [--port 8787]] [--profile <tag>]` | Runs Compact MCP (`< 2,000` estimated discovery tokens) with Host/Origin DNS-rebinding guards on HTTP. |
+| `mcp connect` | `mekong mcp connect <https-url> [--token <bearer>] [--profile <tag>] [--call <tool> [--args '<json>']]` | Calls remote MCP (`tools/list` by default, or `tools/call` with `--call`); reads `MEKONG_MCP_TOKEN` fallback; enforces `safeFetch` SSRF blocks. |
+| `sophia` | `mekong sophia <submit <goal> [--source <id>] [--event <id>] \| status <id> \| verify <id>>` | Runs `SophiaExecutionContractV1` ticket lifecycle and verification evidence. |
+| `doctor` | `mekong doctor` | Verifies Node 22+ `node:sqlite`, Web Crypto, local store, and MCP token budget. |
+| `login` | `mekong login [--endpoint <url>] [--token <token>]` | Optional Mekong Cloud control plane link (`MEKONG_CLOUD_TOKEN` fallback). |
+
+## Cloudflare Workers & D1 Deployment Runbook
+
+### 1. Apply D1 Migrations
+
+Migrations live in `packages/cloud-worker/migrations/` (`0001_init_raas_schema.sql` and `0002_v7_vault_and_payments.sql`):
 
 ```bash
-# Autonomous tax calculation run with PEV verification
-mekong run --goal "Tinh thue TNDN quy 1 nam 2026 cho doanh nghiep thuong mai dien tu"
+# Local D1 dry-run
+npx wrangler d1 migrations apply mekong-db --local --config packages/cloud-worker/wrangler.toml
 
-# OPC One-Person Company Proposal Workflow (Offline 2-Goal lifecycle)
-mekong opc validate-pack
-mekong opc proposal --wait-approval
-mekong opc status --run-id <run_id>
-mekong opc decide --run-id <run_id> --decision approve
-mekong run --pack client-proposal-followup
+# Production remote D1
+npx wrangler d1 migrations apply mekong-db --remote --config packages/cloud-worker/wrangler.toml
 ```
 
----
+### 2. Provision Wrangler Secrets (Never Commit Values)
 
-## Commercial RaaS Pricing & Dual-Rail Checkout
+Set all required secrets with `wrangler secret put --config packages/cloud-worker/wrangler.toml`:
 
-When your business scales beyond local execution, upgrade seamlessly to the **Mekong Cloud RaaS Control Plane** for hosted worker swarms, 24/7 cloud daemons, and immutable compliance ledgers.
+- `AUTH_SIGNING_SECRET` — HMAC-SHA256 signing key (`>= 16` chars, recommended 32+ random bytes) for Cloud Bearer tokens.
+- `DATA_ENCRYPTION_KEYS` — JSON keyring `{"k1":"<base64-32-bytes>"}` for AES-256-GCM `CredentialVault`.
+- `DATA_ENCRYPTION_CURRENT_KEY_ID` — Active key ID in `DATA_ENCRYPTION_KEYS` (e.g. `k1`).
+- `MANDATE_SECRET` — HMAC-SHA256 key for `SophiaExecutionContractV1` `ImmutableMandate` verification.
+- `POLAR_WEBHOOK_SECRET` — Polar webhook HMAC secret (fail-closed `503` if unset).
+- `MOMO_SECRET_KEY` — MoMo IPN HMAC secret (fail-closed `503` if unset).
+- `VNPAY_HASH_SECRET` — VNPAY IPN HMAC secret (fail-closed `503` if unset).
+- `VIETQR_WEBHOOK_SECRET` — VietQR webhook HMAC secret (fail-closed `503` if unset).
 
-Our commercial tiers are backed by **Dual-Rail Checkout**:
-- **Domestic Vietnam Rail:** `vietqr` (Napas 247 Instant Transfer with dynamic EMVCo QR and auto-reconciliation).
-- **International Web3 Rail:** `nowpayments` (USDT / Crypto IPN with instant automated credit top-up).
-- *Polar.sh Decommission:* `POST /webhook/polar` is decommissioned and permanently returns `HTTP 410 Gone` (`polar_rail_decommissioned`).
+### 3. Secret Rotation
 
-| Tier | Price (USD) | Price (VND) | Monthly Quota (MCU) | Included Features |
-|:---|:---:|:---:|:---:|:---|
-| **`BASIC`** | **$199** /mo | **4,975,000 ₫** | **1,500 MCU** | Hosted Control Plane, basic CLI agents, BYOK standard, VietQR payment. |
-| **`PREMIUM`** | **$399** /mo | **9,975,000 ₫** | **4,000 MCU** | Multi-Agent Swarm, cloud task queues, telemetry synchronization. |
-| **`ENTERPRISE`** | **$799** /mo | **19,975,000 ₫** | **10,000 MCU** | Multi-Tenant RBAC, immutable TT78 audit ledger, encrypted key vault (KMS). |
-| **`MASTER`** | **$4,999** /yr | **124,975,000 ₫** | **100,000 MCU** | White-label portal, 24/7 always-on cloud daemon, custom SLA & SLA guarantee. |
+1. **Keyring (`DATA_ENCRYPTION_KEYS`)**: Add the new key ID (`{"k1":"<old>","k2":"<new>"}`) via `wrangler secret put DATA_ENCRYPTION_KEYS`, then set `DATA_ENCRYPTION_CURRENT_KEY_ID` to `k2`. Existing envelopes encrypted under `k1` continue to decrypt until re-encrypted; remove `k1` only after all rows are rotated.
+2. **Auth & Webhook Secrets**: Rotate `AUTH_SIGNING_SECRET`, `MANDATE_SECRET`, or payment provider secrets via `wrangler secret put <NAME> --config packages/cloud-worker/wrangler.toml` during a planned maintenance window and reissue active short-lived bearer tokens.
 
-*(MCU: Mekong Compute Unit. 1 credit = 1 unit of autonomous agent compute. Exchange rate: 25,000 VND / USD).*
-
-### Instant Checkout API
+### 4. Deploy Worker
 
 ```bash
-# Create VietQR Napas 247 checkout session
-curl -X POST https://api.cashclaw.cc/v1/checkout \
-  -H "Content-Type: application/json" \
-  -d '{"tier": "PREMIUM", "rail": "vietqr", "email": "founder@example.vn"}'
-
-# Activate cryptographically signed token (Step 11b)
-mekong license activate --key "MEKONG-RAAS-v1.<payload_b64>.<sig>"
+pnpm build:worker
+npx wrangler deploy --config packages/cloud-worker/wrangler.toml
 ```
 
----
+## 6-Tier Handover Verification Checklist
 
-## Design Intelligence
+Run all 6 tiers from a clean checkout before release or handover:
 
-Native design-quality evaluation system adapted from Hallmark (MIT). Audit, study, and construct design systems with structured schemas and deterministic gates:
-
-```bash
-mekong ui audit page.html                 # Deterministic gate execution + 9-axis score
-mekong ui study page.html --name landing # Generate DesignDNA (design.md / design.json)
-mekong ui approve landing                # Persist approved DNA for multi-agent reuse
-mekong ui benchmark                      # Anti-gaming fixture verification suite
-```
-
----
-
-## Verification & Quality Gates
-
-Every pull request and release is verified against strict automated gates:
-
-```bash
-# 1. Verify 25-Step Open-Core & RaaS Boundary Suites
-pytest tests/test_opencore_saas_25_step_suite.py \
-       tests/test_core_boundary.py \
-       tests/test_dual_rail_checkout.py \
-       tests/test_raas_license_verifier.py \
-       tests/test_durian_grab_honest_diagnosis.py \
-       tests/test_idea_run_blueprint_writing.py \
-       tests/test_opencore_git_boundary_guard.py \
-       tests/test_github_content_25_step_sync.py -v
-
-# 2. Check Repository Open-Core Readiness (100.0%)
-python3 -c "from src.core.opencore.phase_560_opencore_saas_readiness_engine import OpenCoreSaasReadinessEngine as E; r=E.audit_repository('.'); assert r.verdict.value=='PUBLIC_GITHUB_SAAS_READY' and r.completion_pct==100.0; print('Open-Core Audit:', r.verdict.value, r.completion_pct)"
-
-# 3. Assert Zero Codebase Drift on Core Catalog
-git diff --exit-code src/core/opencore/phase_559_opencore_25_step_catalog.py
-```
-
----
-
-## Contributing & Governance
-
-We welcome contributions under our Open-Core model:
-- Read our [Contributing Guide](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md).
-- Security disclosures: please consult [SECURITY.md](SECURITY.md).
-- Architectural specifications: see [docs/architecture.md](docs/architecture.md).
+1. **Tier 1 — Build (`tsc -b`)**: `pnpm build` exits `0` and produces executable `packages/cli/dist/bin.js`.
+2. **Tier 2 — Strict Typecheck**: `pnpm typecheck` exits `0` across all 3 packages and `test/` with zero `: any`.
+3. **Tier 3 — Lint & Format (Biome)**: `pnpm lint` exits `0` (`noExplicitAny: error`).
+4. **Tier 4 — Conformance, Architecture Gates & CLI E2E**: `pnpm test` exits `0`, verifying tracked files `<= 95`, zero LLM SDKs/`node:fs` in `@mekong/core`, Compact MCP `tools/list` `< 2,000` estimated tokens, governed `/mcp` D1 query budget `<= 6`, fail-closed payment webhooks, and `test/cli-e2e.test.ts` (version, vault retarget re-quarantine, SSRF block, remote MCP auth/call).
+5. **Tier 5 — Cloudflare Worker Bundle Dry-Run**: `pnpm build:worker` exits `0` with zero Node-only import errors.
+6. **Tier 6 — Live CLI Smoke**: Run `node packages/cli/dist/bin.js --version` (`7.0.0`) and `node packages/cli/dist/bin.js doctor` (`nodeSqliteAvailable: true`, `webCryptoAvailable: true`, `drmEnabled: false`, `mcpDiscoveryEstimatedTokens < 2000`).
 
 ## License
 
-Mekong CLI core is open-source software licensed under the [MIT License](LICENSE).
-Copyright (c) 2026 Mekong CLI Contributors.
+MIT License (`LICENSE`). Patterns adapted from `bestagentkits/agentkit-mcp` carry Apache-2.0 attribution in `third_party/agentkit-mcp/`.

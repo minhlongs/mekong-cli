@@ -1,0 +1,27 @@
+name = "mekong-cloud-worker"
+main = "src/index.ts"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+account_id = "f691e83094f776311a1bfe3f8b126f1c"
+
+[vars]
+ENVIRONMENT = "production"
+OAUTH_ISSUER = "https://cloud.mekong.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "mekong-db"
+database_id = "231c8d3a-4e59-46e6-86a5-7bb0af3b0810"
+migrations_dir = "migrations"
+
+[[kv_namespaces]]
+binding = "RATE_LIMIT_KV"
+id = "982a12a5ea414244988a51d743eb14e7"
+
+# Required Wrangler secrets (never commit values):
+# AUTH_SIGNING_SECRET, DATA_ENCRYPTION_KEYS, DATA_ENCRYPTION_CURRENT_KEY_ID, MANDATE_SECRET,
+# POLAR_WEBHOOK_SECRET, MOMO_SECRET_KEY, VNPAY_HASH_SECRET, VIETQR_WEBHOOK_SECRET
+
+[triggers]
+crons = ["*/30 * * * *"]
