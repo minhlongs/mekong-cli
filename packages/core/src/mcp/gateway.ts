@@ -254,7 +254,10 @@ export class CompactMcpGateway {
           }
         }
 
-        const result = await this.vault.executeRestOperation(ctx.owner, op, callArgs);
+        const result =
+          op.connectionKind === "mcp"
+            ? await this.vault.executeMcpOperation(ctx.owner, op, callArgs)
+            : await this.vault.executeRestOperation(ctx.owner, op, callArgs);
         return {
           status: "EXECUTED",
           httpStatus: result.status,

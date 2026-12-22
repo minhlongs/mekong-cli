@@ -1,4 +1,5 @@
 import type { SqlDatabase } from "../db/sql-database.js";
+import { callRemoteMcp } from "../mcp/transport.js";
 import { type SafeFetchPolicy, safeFetch } from "../net/safe-fetch.js";
 import {
   type CredentialVault,
@@ -7,7 +8,7 @@ import {
   canonicalJson,
   sha256Hex,
 } from "./credential-vault.js";
-import type { ImportPreview, RiskLevel } from "./importers.js";
+import type { ImportPreview, ImportedOperationDraft, RiskLevel } from "./importers.js";
 import { projectResponse } from "./projection.js";
 
 export type ConnectionKind = "mcp" | "rest";
@@ -30,6 +31,7 @@ export interface VaultOperation {
   readonly owner: string;
   readonly connectionId: string;
   readonly connectionName: string;
+  readonly connectionKind?: ConnectionKind;
   readonly operationId: string;
   readonly name: string;
   readonly description: string;
@@ -98,15 +100,82 @@ export class ApiVault {
         `Import digest mismatch: expected ${expectedDigest}, preview has ${preview.digest}`,
       );
     }
+    return this.persistConnectionOperations(owner, {
+      name: preview.name,
+      kind,
+      baseUrl: preview.baseUrl,
+      tags: preview.tags,
+      credentialPlacement: preview.credentialPlacement,
+      credentialHeaderName: preview.credentialHeaderName,
+      operations: preview.operations,
+    });
+  }
 
+  async importMcpTools(
+    owner: string,
+    input: {
+      name: string;
+      baseUrl: string;
+      tags?: readonly string[];
+      tools: ReadonlyArray<{
+        name: string;
+        description?: string;
+        inputSchema?: Record<string, unknown>;
+        riskLevel?: RiskLevel;
+      }>;
+    },
+  ): Promise<{ connection: VaultConnection; operations: VaultOperation[]; requarantined: number }> {
+    const connName = input.name.trim();
+    if (!connName) {
+      throw new Error("MCP connection name is required");
+    }
+    const baseUrl = input.baseUrl.replace(/\/+$/, "");
+    const parsedUrl = new URL(baseUrl);
+    const pathTemplate = parsedUrl.pathname || "/";
+    const tags = [...new Set(input.tags ?? [])];
+
+    const operations: ImportedOperationDraft[] = input.tools.map((tool) => ({
+      operationId: tool.name,
+      name: `${connName}.${tool.name}`,
+      description: tool.description ?? `MCP tool ${tool.name}`,
+      method: "MCP",
+      pathTemplate,
+      paramsSchema: tool.inputSchema ?? { type: "object", properties: {} },
+      riskLevel: tool.riskLevel ?? "HIGH",
+      tags,
+    }));
+
+    return this.persistConnectionOperations(owner, {
+      name: connName,
+      kind: "mcp",
+      baseUrl,
+      tags,
+      credentialPlacement: "header",
+      credentialHeaderName: "Authorization",
+      operations,
+    });
+  }
+
+  private async persistConnectionOperations(
+    owner: string,
+    spec: {
+      name: string;
+      kind: ConnectionKind;
+      baseUrl: string;
+      tags: readonly string[];
+      credentialPlacement: string;
+      credentialHeaderName: string;
+      operations: readonly ImportedOperationDraft[];
+    },
+  ): Promise<{ connection: VaultConnection; operations: VaultOperation[]; requarantined: number }> {
     const existing = await this.db.first<{ id: string; secret_ref: string | null }>(
       "SELECT id, secret_ref FROM vault_connections WHERE owner = ? AND name = ?",
-      [owner, preview.name],
+      [owner, spec.name],
     );
     const connectionId =
       existing?.id ?? `conn_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const secretRef = existing?.secret_ref ?? `${owner}:${connectionId}`;
-    const origin = new URL(preview.baseUrl).origin;
+    const origin = new URL(spec.baseUrl).origin;
 
     if (existing) {
       await this.db.run(
@@ -114,11 +183,11 @@ export class ApiVault {
          SET kind = ?, base_url = ?, tags_json = ?, credential_placement = ?, credential_header_name = ?, updated_at = datetime('now')
          WHERE id = ? AND owner = ?`,
         [
-          kind,
-          preview.baseUrl,
-          JSON.stringify(preview.tags),
-          preview.credentialPlacement,
-          preview.credentialHeaderName,
+          spec.kind,
+          spec.baseUrl,
+          JSON.stringify(spec.tags),
+          spec.credentialPlacement,
+          spec.credentialHeaderName,
           connectionId,
           owner,
         ],
@@ -131,28 +200,28 @@ export class ApiVault {
         [
           connectionId,
           owner,
-          preview.name,
-          kind,
-          preview.baseUrl,
-          JSON.stringify(preview.tags),
-          preview.credentialPlacement,
-          preview.credentialHeaderName,
+          spec.name,
+          spec.kind,
+          spec.baseUrl,
+          JSON.stringify(spec.tags),
+          spec.credentialPlacement,
+          spec.credentialHeaderName,
           secretRef,
         ],
       );
     }
 
     let requarantined = 0;
-    for (const op of preview.operations) {
+    for (const op of spec.operations) {
       const fingerprint = await computeOperationFingerprint({
         method: op.method,
         pathTemplate: op.pathTemplate,
         paramsSchema: op.paramsSchema,
         riskLevel: op.riskLevel,
         origin,
-        baseUrl: preview.baseUrl,
-        credentialPlacement: preview.credentialPlacement,
-        headerNames: [preview.credentialHeaderName],
+        baseUrl: spec.baseUrl,
+        credentialPlacement: spec.credentialPlacement,
+        headerNames: [spec.credentialHeaderName],
         secretRef,
       });
 
@@ -222,7 +291,7 @@ export class ApiVault {
     }
 
     const connection = (await this.getConnection(owner, connectionId))!;
-    const operations = await this.listOperations(owner, { connectionId });
+    const operations = await this.listOperations(owner, { connectionId, includeQuarantined: true });
     return { connection, operations, requarantined };
   }
 
@@ -335,7 +404,7 @@ export class ApiVault {
   ): Promise<VaultOperation[]> {
     const params: Array<string | number> = [owner];
     let sql = `
-      SELECT o.*, c.name AS connection_name
+      SELECT o.*, c.name AS connection_name, c.kind AS connection_kind
       FROM vault_operations o
       JOIN vault_connections c ON c.id = o.connection_id
       WHERE o.owner = ?
@@ -356,13 +425,87 @@ export class ApiVault {
 
   async findOperation(owner: string, nameOrId: string): Promise<VaultOperation | null> {
     const row = await this.db.first<Record<string, unknown>>(
-      `SELECT o.*, c.name AS connection_name
+      `SELECT o.*, c.name AS connection_name, c.kind AS connection_kind
        FROM vault_operations o
        JOIN vault_connections c ON c.id = o.connection_id
        WHERE o.owner = ? AND (o.id = ? OR o.name = ? OR o.operation_id = ?)`,
       [owner, nameOrId, nameOrId, nameOrId],
     );
     return row ? mapOperation(row) : null;
+  }
+
+  private async resolveCredentialHeader(
+    owner: string,
+    conn: VaultConnection,
+  ): Promise<{ headerName: string; headerValue: string } | null> {
+    const credRow = await this.db.first<{ key_id: string; iv: string; ciphertext: string }>(
+      "SELECT key_id, iv, ciphertext FROM vault_credentials WHERE owner = ? AND connection_id = ?",
+      [owner, conn.id],
+    );
+    if (!credRow) return null;
+    const cred = await this.credentialVault.decrypt(
+      { keyId: credRow.key_id, iv: credRow.iv, ciphertext: credRow.ciphertext },
+      { owner, connectionId: conn.id },
+    );
+    const headerName = cred.headerName ?? conn.credentialHeaderName;
+    const headerValue =
+      cred.scheme === "bearer"
+        ? `Bearer ${cred.value}`
+        : cred.scheme === "basic"
+          ? `Basic ${cred.value}`
+          : cred.value;
+    return { headerName, headerValue };
+  }
+
+  async executeMcpOperation(
+    owner: string,
+    op: VaultOperation,
+    args: Record<string, unknown>,
+    fetchPolicyOverride?: SafeFetchPolicy,
+  ): Promise<{ status: number; data: unknown }> {
+    const conn = await this.getConnection(owner, op.connectionId);
+    if (!conn) throw new Error(`Connection "${op.connectionId}" not found`);
+    if (conn.kind !== "mcp") {
+      throw new Error(`Connection "${conn.name}" is kind "${conn.kind}", expected "mcp"`);
+    }
+
+    const headers: Record<string, string> = {};
+    const resolvedCred = await this.resolveCredentialHeader(owner, conn);
+    if (resolvedCred) {
+      headers[resolvedCred.headerName] = resolvedCred.headerValue;
+    }
+
+    const mergedCredentialHeaders = [
+      ...(this.fetchPolicy.credentialHeaders ?? []),
+      ...(fetchPolicyOverride?.credentialHeaders ?? []),
+      ...(resolvedCred ? [resolvedCred.headerName] : []),
+    ];
+
+    const policy: SafeFetchPolicy = {
+      ...this.fetchPolicy,
+      ...fetchPolicyOverride,
+      credentialHeaders: mergedCredentialHeaders,
+    };
+
+    const rpcRes = await callRemoteMcp(
+      conn.baseUrl,
+      {
+        jsonrpc: "2.0",
+        id: crypto.randomUUID(),
+        method: "tools/call",
+        params: { name: op.operationId, arguments: args },
+      },
+      { headers, policy },
+    );
+
+    const rawPayload = rpcRes.error ?? rpcRes.result;
+    const projected = op.projectionPath
+      ? projectResponse(rawPayload, op.projectionPath)
+      : rawPayload;
+    return {
+      status: rpcRes.error ? 502 : 200,
+      data: projected,
+    };
   }
 
   async executeRestOperation(
@@ -374,30 +517,15 @@ export class ApiVault {
     const conn = await this.getConnection(owner, op.connectionId);
     if (!conn) throw new Error(`Connection "${op.connectionId}" not found`);
 
-    const credRow = await this.db.first<{ key_id: string; iv: string; ciphertext: string }>(
-      "SELECT key_id, iv, ciphertext FROM vault_credentials WHERE owner = ? AND connection_id = ?",
-      [owner, conn.id],
-    );
-
     const headers = new Headers({
       accept: "application/json",
     });
 
-    let credHeaderName: string | undefined;
-    if (credRow) {
-      const cred = await this.credentialVault.decrypt(
-        { keyId: credRow.key_id, iv: credRow.iv, ciphertext: credRow.ciphertext },
-        { owner, connectionId: conn.id },
-      );
-      credHeaderName = cred.headerName ?? conn.credentialHeaderName;
-      const headerValue =
-        cred.scheme === "bearer"
-          ? `Bearer ${cred.value}`
-          : cred.scheme === "basic"
-            ? `Basic ${cred.value}`
-            : cred.value;
-      headers.set(credHeaderName, headerValue);
+    const resolvedCred = await this.resolveCredentialHeader(owner, conn);
+    if (resolvedCred) {
+      headers.set(resolvedCred.headerName, resolvedCred.headerValue);
     }
+    const credHeaderName = resolvedCred?.headerName;
 
     let path = op.pathTemplate;
     const query = new URLSearchParams();
@@ -487,6 +615,7 @@ function mapOperation(row: Record<string, unknown>): VaultOperation {
     owner: String(row.owner),
     connectionId: String(row.connection_id),
     connectionName: String(row.connection_name ?? ""),
+    connectionKind: (row.connection_kind === "mcp" ? "mcp" : "rest") as ConnectionKind,
     operationId: String(row.operation_id),
     name: String(row.name),
     description: String(row.description ?? ""),

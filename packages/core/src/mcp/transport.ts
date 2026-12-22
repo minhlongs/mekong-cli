@@ -99,21 +99,81 @@ export async function handleMcpJsonRpc(
   }
 }
 
+export interface CallRemoteMcpOptions {
+  headers?: Record<string, string>;
+  policy?: SafeFetchPolicy;
+  sessionId?: string;
+  onSessionId?: (sessionId: string) => void;
+}
+
+function isJsonRpcResponseObject(value: unknown): value is JsonRpcResponse {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return rec.jsonrpc === "2.0" && ("result" in rec || "error" in rec);
+}
+
+function parseSseJsonRpcResponses(bodyText: string): JsonRpcResponse[] {
+  const responses: JsonRpcResponse[] = [];
+  const lines = bodyText.split(/\r?\n/);
+  let dataLines: string[] = [];
+
+  const flushEvent = () => {
+    if (dataLines.length === 0) return;
+    const payload = dataLines.join("\n").trim();
+    dataLines = [];
+    if (!payload) return;
+    try {
+      const parsed: unknown = JSON.parse(payload);
+      if (isJsonRpcResponseObject(parsed)) {
+        responses.push(parsed);
+      }
+    } catch {
+      // Ignore non-JSON keepalives or non-JSON-RPC SSE payloads
+    }
+  };
+
+  for (const line of lines) {
+    if (line === "") {
+      flushEvent();
+      continue;
+    }
+    if (line.startsWith(":")) {
+      continue;
+    }
+    if (line.startsWith("data:")) {
+      const value = line.startsWith("data: ") ? line.slice(6) : line.slice(5);
+      dataLines.push(value);
+    }
+  }
+  flushEvent();
+
+  return responses;
+}
+
 export async function callRemoteMcp(
   endpointUrl: string,
   request: JsonRpcRequest,
-  options: { headers?: Record<string, string>; policy?: SafeFetchPolicy } = {},
+  options: CallRemoteMcpOptions = {},
 ): Promise<JsonRpcResponse> {
+  const headers = new Headers({
+    "content-type": "application/json",
+    accept: "application/json, text/event-stream",
+    "mcp-protocol-version": "2025-03-26",
+  });
+  if (options.sessionId) {
+    headers.set("mcp-session-id", options.sessionId);
+  }
+  if (options.headers) {
+    for (const [k, v] of Object.entries(options.headers)) {
+      headers.set(k, v);
+    }
+  }
+
   const response = await safeFetch(
     endpointUrl,
     {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-        "mcp-protocol-version": "2025-03-26",
-        ...(options.headers ?? {}),
-      },
+      headers,
       body: JSON.stringify(request),
     },
     options.policy,
@@ -121,5 +181,41 @@ export async function callRemoteMcp(
   if (!response.ok) {
     throw new Error(`Remote MCP HTTP ${response.status}`);
   }
+
+  const returnedSessionId = response.headers.get("mcp-session-id");
+  if (returnedSessionId && options.onSessionId) {
+    options.onSessionId(returnedSessionId);
+  }
+
+  if (response.status === 202 && request.id === undefined) {
+    await response.body?.cancel().catch(() => undefined);
+    return { jsonrpc: "2.0", id: null, result: {} };
+  }
+
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("text/event-stream")) {
+    const text = await response.text();
+    const frames = parseSseJsonRpcResponses(text);
+    if (frames.length === 0) {
+      throw new Error("Remote MCP SSE stream contained no valid JSON-RPC response");
+    }
+    if (request.id !== undefined && request.id !== null) {
+      for (let i = frames.length - 1; i >= 0; i--) {
+        if (frames[i]!.id === request.id) {
+          return frames[i]!;
+        }
+      }
+    }
+    return frames[frames.length - 1]!;
+  }
+
+  if (response.status === 202) {
+    const text = (await response.text()).trim();
+    if (!text) {
+      return { jsonrpc: "2.0", id: request.id ?? null, result: {} };
+    }
+    return JSON.parse(text) as JsonRpcResponse;
+  }
+
   return (await response.json()) as JsonRpcResponse;
 }
