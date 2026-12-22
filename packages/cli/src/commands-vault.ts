@@ -8,7 +8,9 @@ const VALID_SCHEMES = new Set(["bearer", "api_key", "basic", "header"]);
 export async function handleVaultCommand(args: readonly string[]): Promise<number> {
   const sub = args[0];
   if (!sub || sub === "--help" || sub === "-h") {
-    console.log("Usage: mekong vault <import|list|set-credential|approve|policy> [options]");
+    console.log(
+      "Usage: mekong vault <import|list|set-credential|approve|policy|retarget> [options]",
+    );
     return 0;
   }
 
@@ -182,6 +184,52 @@ export async function handleVaultCommand(args: readonly string[]): Promise<numbe
       }
       const op = await ctx.vault.setOperationPolicy(ctx.owner, opName, { mode });
       console.log(JSON.stringify({ ok: true, operation: op.name, mode: op.mode }, null, 2));
+      return 0;
+    }
+
+    if (sub === "retarget") {
+      let parsed: ReturnType<typeof parseFlags>;
+      try {
+        parsed = parseFlags(rest, { string: ["--base-url", "--header"] });
+      } catch (err) {
+        console.error(err instanceof CliFlagError ? err.message : String(err));
+        return 1;
+      }
+      const connName = parsed.positionals[0];
+      const rawBaseUrl = getStringFlag(parsed, "--base-url");
+      const rawHeader = getStringFlag(parsed, "--header");
+      if (rawBaseUrl !== undefined && rawBaseUrl.trim() === "") {
+        console.error("Invalid --base-url value: cannot be empty");
+        return 1;
+      }
+      if (rawHeader !== undefined && rawHeader.trim() === "") {
+        console.error("Invalid --header value: cannot be empty");
+        return 1;
+      }
+      const baseUrl = rawBaseUrl?.trim();
+      const credentialHeaderName = rawHeader?.trim();
+      if (!connName || (!baseUrl && !credentialHeaderName)) {
+        console.error(
+          "Usage: mekong vault retarget <connection> [--base-url <url>] [--header <headerName>]",
+        );
+        return 1;
+      }
+      const conn = await ctx.vault.getConnection(ctx.owner, connName);
+      if (!conn) {
+        console.error(`Connection "${connName}" not found`);
+        return 1;
+      }
+      const res = await ctx.vault.retargetConnection(ctx.owner, conn.id, {
+        baseUrl,
+        credentialHeaderName,
+      });
+      console.log(
+        JSON.stringify(
+          { ok: true, connection: conn.name, requarantined: res.requarantined },
+          null,
+          2,
+        ),
+      );
       return 0;
     }
 
