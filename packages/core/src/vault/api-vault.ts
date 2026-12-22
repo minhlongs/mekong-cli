@@ -312,7 +312,7 @@ export class ApiVault {
       [nextBaseUrl, nextHeader, connectionId, owner],
     );
 
-    const ops = await this.listOperations(owner, { connectionId });
+    const ops = await this.listOperations(owner, { connectionId, includeQuarantined: true });
     let requarantined = 0;
     for (const op of ops) {
       const nextFp = await computeOperationFingerprint({

@@ -392,8 +392,11 @@ billingRoutes.post("/webhooks/momo", async (c) => {
     );
   }
 
-  const resultCodeNum = Number(ipn.resultCode);
-  if (Number.isNaN(resultCodeNum) || resultCodeNum !== 0) {
+  const isPaidResult =
+    typeof ipn.resultCode === "number"
+      ? ipn.resultCode === 0
+      : /^\d+$/.test(ipn.resultCode.trim()) && Number.parseInt(ipn.resultCode.trim(), 10) === 0;
+  if (!isPaidResult) {
     return c.json({ received: true, status: "ignored", credits_added: 0 }, 200);
   }
 

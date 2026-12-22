@@ -179,6 +179,7 @@ export async function callRemoteMcp(
     options.policy,
   );
   if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(`Remote MCP HTTP ${response.status}`);
   }
 
