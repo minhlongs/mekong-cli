@@ -1,5 +1,5 @@
 import type { SqlDatabase } from "../db/sql-database.js";
-import { type SafeFetchPolicy, assertSafeDestination } from "../net/safe-fetch.js";
+import { type SafeFetchPolicy, assertSafeDestination, safeFetch } from "../net/safe-fetch.js";
 import { canonicalJson, constantTimeEqual, hmacHex } from "../vault/credential-vault.js";
 import type { ExecutionTruthStatus } from "./pev-runtime.js";
 
@@ -542,6 +542,128 @@ export class SophiaExecutionContractV1 {
       action: "unchanged",
       truthStatus: String(latest?.truth_status ?? row.truth_status) as ExecutionTruthStatus,
     };
+  }
+
+  async dispatch_pending_reports(
+    options: { owner?: string; limit?: number; maxAttempts?: number } = {},
+  ): Promise<{ processed: number; sent: number; failedRetryable: number; deadLettered: number }> {
+    const limit = Math.max(1, Math.floor(options.limit ?? 50));
+    const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? 3));
+
+    const clauses: string[] = [
+      "o.delivery_status IN ('PENDING', 'FAILED_RETRYABLE')",
+      "TRIM(o.callback_url) != ''",
+    ];
+    const params: Array<string | number> = [];
+    if (options.owner) {
+      clauses.push("t.owner = ?");
+      params.push(options.owner);
+    }
+    params.push(limit);
+
+    const rows = await this.db.query<Record<string, unknown>>(
+      `SELECT o.id, o.ticket_id, o.callback_url, o.payload_json, o.attempts, t.owner
+       FROM sophia_outbox o
+       JOIN sophia_tickets t ON t.ticket_id = o.ticket_id
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY o.created_at ASC
+       LIMIT ?`,
+      params,
+    );
+
+    let processed = 0;
+    let sent = 0;
+    let failedRetryable = 0;
+    let deadLettered = 0;
+
+    for (const row of rows) {
+      const outboxId = String(row.id);
+      const ticketId = String(row.ticket_id);
+      const rowOwner = String(row.owner ?? "local");
+      const callbackUrl = String(row.callback_url).trim();
+      if (!callbackUrl) continue;
+
+      const rawPayload = String(row.payload_json ?? "{}");
+      let bodyStr = rawPayload;
+      try {
+        bodyStr = canonicalJson(JSON.parse(rawPayload));
+      } catch {
+        // Preserve raw payload string if not valid JSON
+      }
+
+      const currentAttempts = Number(row.attempts ?? 0);
+      const nextAttempts = currentAttempts + 1;
+      const signature = await hmacHex(this.mandateSecret, bodyStr, "SHA-256");
+
+      processed++;
+      let succeeded = false;
+      let errorMsg: string | null = null;
+
+      try {
+        const response = await safeFetch(
+          callbackUrl,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              "x-sophia-signature": signature,
+            },
+            body: bodyStr,
+          },
+          this.fetchPolicy,
+        );
+        await response.body?.cancel().catch(() => undefined);
+        if (response.ok) {
+          succeeded = true;
+        } else {
+          errorMsg = `HTTP ${response.status}`;
+        }
+      } catch (err) {
+        errorMsg = err instanceof Error ? err.message : String(err);
+      }
+
+      if (succeeded) {
+        await this.db.batch([
+          {
+            sql: `UPDATE sophia_outbox
+                  SET delivery_status = 'SENT', attempts = ?, last_error = NULL, updated_at = datetime('now')
+                  WHERE id = ?`,
+            params: [nextAttempts, outboxId],
+          },
+          {
+            sql: `UPDATE sophia_tickets
+                  SET delivery_outcome = 'SENT', updated_at = datetime('now')
+                  WHERE ticket_id = ? AND owner = ?`,
+            params: [ticketId, rowOwner],
+          },
+        ]);
+        sent++;
+      } else {
+        const nextStatus: DeliveryOutcome =
+          nextAttempts >= maxAttempts ? "DEAD_LETTER" : "FAILED_RETRYABLE";
+        await this.db.batch([
+          {
+            sql: `UPDATE sophia_outbox
+                  SET delivery_status = ?, attempts = ?, last_error = ?, updated_at = datetime('now')
+                  WHERE id = ?`,
+            params: [nextStatus, nextAttempts, errorMsg ?? "delivery_failed", outboxId],
+          },
+          {
+            sql: `UPDATE sophia_tickets
+                  SET delivery_outcome = ?, updated_at = datetime('now')
+                  WHERE ticket_id = ? AND owner = ?`,
+            params: [nextStatus, ticketId, rowOwner],
+          },
+        ]);
+        if (nextStatus === "DEAD_LETTER") {
+          deadLettered++;
+        } else {
+          failedRetryable++;
+        }
+      }
+    }
+
+    return { processed, sent, failedRetryable, deadLettered };
   }
 
   async list_durable_reports(
